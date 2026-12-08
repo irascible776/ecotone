@@ -198,6 +198,95 @@ test('gateway and workers rebalance leased worlds and recover safely', { timeout
     await pool.query("DELETE FROM ecotone_bot_history WHERE world_id='alder-basin'").catch(() => {});
     await pool.query("DELETE FROM ecotone_worlds WHERE id='alder-basin'").catch(() => {});
     await pool.query('DELETE FROM ecotone_accounts WHERE world_id=ANY($1)', [ids]).catch(() => {});
+  }
+});
+
+test('multiple gateways share workers via mesh, elect one placement leader, and survive leader crash without dropping spectators', { timeout: 120000 }, async () => {
+  const g1Port = await port();
+  const g2Port = await port();
+  const g1Url = `http://127.0.0.1:${g1Port}`;
+  const g2Url = `http://127.0.0.1:${g2Port}`;
+  const workerPorts = [await port(), await port()];
+  const env: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: databaseUrl, WORKER_SECRET: secret, HOST: '127.0.0.1' };
+  delete env.RENDER;
+  const g1 = launch(['dist/server/main.js', '--gateway'], { ...env, PORT: String(g1Port) });
+  const g2 = launch(['dist/server/main.js', '--gateway'], { ...env, PORT: String(g2Port) });
+  const meshEnv = { ...env, GATEWAY_URLS: `${g1Url},${g2Url}` };
+  const w1 = launch(['dist/server/worker.js'], { ...meshEnv, PORT: String(workerPorts[0]) });
+  const w2 = launch(['dist/server/worker.js'], { ...meshEnv, PORT: String(workerPorts[1]) });
+  const sockets: WebSocket[] = [];
+  const ids: string[] = [];
+  try {
+    await Promise.all([
+      waitFor(async () => (await http(g1Url, '/health').then(r => r.json()).catch(() => undefined) as { workers?: number } | undefined)?.workers === 2 ? true : undefined),
+      waitFor(async () => (await http(g2Url, '/health').then(r => r.json()).catch(() => undefined) as { workers?: number } | undefined)?.workers === 2 ? true : undefined),
+    ]);
+
+    const leaderInfo = await waitFor(async () => {
+      const h1 = await http(g1Url, '/health').then(r => r.json()) as { placementLeader: boolean };
+      const h2 = await http(g2Url, '/health').then(r => r.json()) as { placementLeader: boolean };
+      if (Number(h1.placementLeader) + Number(h2.placementLeader) === 1) return { g1Leader: h1.placementLeader, g2Leader: h2.placementLeader };
+    });
+
+    const reg = await http(g1Url, '/api/accounts', 'POST', { username: 'mesh0', password: 'cluster-test-password' });
+    assert.equal(reg.status, 201, g1.output());
+    const cookie = reg.headers.get('set-cookie')!.split(';')[0];
+    const worldId = (await reg.json() as { owner: WorldOwner }).owner.worldId;
+    ids.push(worldId);
+
+    const standbyUrl = leaderInfo.g1Leader ? g2Url : g1Url;
+    const standbyPort = leaderInfo.g1Leader ? g2Port : g1Port;
+    const leaderPort = leaderInfo.g1Leader ? g1Port : g2Port;
+    const leaderProc = leaderInfo.g1Leader ? g1 : g2;
+
+    const wsLeader = socket(`ws://127.0.0.1:${leaderPort}/live?world=${worldId}`);
+    const wsStandby = socket(`ws://127.0.0.1:${standbyPort}/live?world=${worldId}`);
+    sockets.push(wsLeader, wsStandby);
+    const msgsLeader: WorldMessage[] = [];
+    const msgsStandby: WorldMessage[] = [];
+    wsLeader.on('message', data => msgsLeader.push(JSON.parse(data.toString()) as WorldMessage));
+    wsStandby.on('message', data => msgsStandby.push(JSON.parse(data.toString()) as WorldMessage));
+    assert.equal((await waitFor(() => msgsLeader[0])).type, 'snapshot');
+    assert.equal((await waitFor(() => msgsStandby[0])).type, 'snapshot');
+
+    // Cross-gateway authenticated write on standby routes cleanly to the owning worker and streams to both gateways
+    const skillRes = await http(standbyUrl, `/api/worlds/${worldId}/bots/bot-1/skill`, 'POST', {
+      skill: 'gatherer', additionalSkills: ['farmer'], requestId: 'mesh-cross-gateway-skill',
+    }, cookie);
+    assert.equal(skillRes.status, 200, `standby mutation failed: ${standbyUrl}`);
+    await waitFor(() => msgsStandby.some(m => m.type === 'update' && m.world.history.some(e => e.text.startsWith('Player assigned gatherer'))) ? true : undefined);
+    await waitFor(() => msgsLeader.some(m => m.type === 'update' && m.world.history.some(e => e.text.startsWith('Player assigned gatherer'))) ? true : undefined);
+
+    // Hard crash active placement leader gateway (SIGKILL) -> surviving gateway keeps workers/streams alive and wins placement leadership
+    let standbyClosed = false;
+    wsStandby.once('close', () => { standbyClosed = true; });
+    leaderProc.child.kill('SIGKILL');
+    await once(leaderProc.child, 'exit');
+
+    await waitFor(async () => {
+      const h = await http(standbyUrl, '/health').then(r => r.json()) as { workers: number; placementLeader: boolean };
+      return h.workers === 2 && h.placementLeader ? true : undefined;
+    }, 15000);
+    assert.equal(standbyClosed, false, 'surviving gateway live stream must not drop when peer gateway crashes');
+
+    const reg2 = await http(standbyUrl, '/api/accounts', 'POST', { username: 'mesh1', password: 'cluster-test-password' });
+    assert.equal(reg2.status, 201);
+    const worldId2 = (await reg2.json() as { owner: WorldOwner }).owner.worldId;
+    ids.push(worldId2);
+    await waitFor(async () => {
+      const { rows } = await pool.query('SELECT owner_id FROM ecotone_worlds WHERE id=$1 AND owner_until>clock_timestamp()', [worldId2]);
+      return rows.length === 1 ? true : undefined;
+    });
+  } finally {
+    for (const ws of sockets) if (ws.readyState === WebSocket.OPEN) ws.terminate();
+    for (const proc of [w1, w2, g1, g2]) await stop(proc).catch(() => {});
+    await pool.query('DELETE FROM ecotone_bot_history WHERE world_id=ANY($1)', [ids]).catch(() => {});
+    await pool.query('DELETE FROM ecotone_worlds WHERE id=ANY($1)', [ids]).catch(() => {});
+    await pool.query("DELETE FROM ecotone_bot_history WHERE world_id='alder-basin'").catch(() => {});
+    await pool.query("DELETE FROM ecotone_worlds WHERE id='alder-basin'").catch(() => {});
+    await pool.query('DELETE FROM ecotone_accounts WHERE world_id=ANY($1)', [ids]).catch(() => {});
+    await pool.query('DELETE FROM ecotone_sessions WHERE username = ANY($1)', [['mesh0', 'mesh1']]).catch(() => {});
+    await pool.query("DELETE FROM ecotone_gateway_leader WHERE role='placement'").catch(() => {});
     await pool.end();
   }
 });

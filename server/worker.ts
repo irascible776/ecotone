@@ -3,25 +3,26 @@ import { createServer } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { WebSocket } from 'ws';
 import { WorkerWorlds } from './workers/worlds.js';
-import { readWorkerSecret, workerMessageLimit, workerPath, type WorkerCommand, type WorkerLoad, type WorkerMessage, type WorkerRequest } from './workers/worker_messages.js';
+import { parseGatewayTargets, readWorkerSecret, workerMessageLimit, type WorkerCommand, type WorkerLoad, type WorkerMessage, type WorkerRequest } from './workers/worker_messages.js';
 
 const databaseUrl = process.env.DATABASE_URL;
-if (!databaseUrl || !process.env.GATEWAY_URL) throw new Error('Workers require DATABASE_URL and GATEWAY_URL.');
-const gateway = new URL(workerPath, process.env.GATEWAY_URL);
-if (gateway.protocol === 'https:') gateway.protocol = 'wss:';
-if (gateway.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(gateway.hostname)) gateway.protocol = 'ws:';
-if (gateway.protocol !== 'wss:' && !(gateway.protocol === 'ws:' && ['localhost', '127.0.0.1', '[::1]'].includes(gateway.hostname))) {
-  throw new Error('Use an HTTPS gateway URL outside local development.');
-}
+if (!databaseUrl) throw new Error('Workers require DATABASE_URL and GATEWAY_URL or GATEWAY_URLS.');
+const gateways = parseGatewayTargets(process.env.GATEWAY_URLS, process.env.GATEWAY_URL);
 
 const workerId = randomUUID();
 const secret = readWorkerSecret();
-let currentConnection: WebSocket | undefined;
-let reconnect: NodeJS.Timeout | undefined;
 let stopping = false;
-let reconnectDelay = 1000;
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 loopDelay.enable();
+
+type GatewayLink = {
+  target: URL;
+  socket?: WebSocket;
+  reconnect?: NodeJS.Timeout;
+  reconnectDelay: number;
+  subscriptions: Map<string, () => void>;
+};
+const links: GatewayLink[] = gateways.map(target => ({ target, reconnectDelay: 1000, subscriptions: new Map() }));
 
 function readLoad(resetDelay = false): WorkerLoad {
   const stats = worlds.telemetry();
@@ -34,17 +35,19 @@ function readLoad(resetDelay = false): WorkerLoad {
   };
 }
 
-const worlds = new WorkerWorlds(databaseUrl, workerId, () => {
-  if (!stopping && currentConnection) send(currentConnection, { type: 'ready', worlds: worlds.worldIds(), load: readLoad() });
-});
-
 function send(connection: WebSocket, message: WorkerMessage) {
   if (connection.readyState !== WebSocket.OPEN) return;
   if (connection.bufferedAmount > workerMessageLimit) { connection.terminate(); return; }
   connection.send(JSON.stringify(message));
 }
 
-function executeCommand(connection: WebSocket, subscriptions: Map<string, () => void>, command: WorkerCommand) {
+const worlds = new WorkerWorlds(databaseUrl, workerId, () => {
+  if (stopping) return;
+  const ready: WorkerMessage = { type: 'ready', worlds: worlds.worldIds(), load: readLoad() };
+  for (const link of links) if (link.socket) send(link.socket, ready);
+});
+
+function executeCommand(link: GatewayLink, connection: WebSocket, command: WorkerCommand) {
   if (stopping) throw new Error('Worker is draining.');
   const id = command.worldId;
   switch (command.type) {
@@ -54,39 +57,38 @@ function executeCommand(connection: WebSocket, subscriptions: Map<string, () => 
     case 'history': return worlds.history(id, command.botId, command.before ?? Infinity);
     case 'changeSkill': return worlds.changeSkill(id, command.change);
     case 'subscribe': {
-      if (subscriptions.has(id)) return;
+      if (link.subscriptions.has(id)) return;
       const unsubscribe = worlds.subscribe(id, {
         send: message => send(connection, { type: 'world', worldId: id, message }),
         close: () => {
-          subscriptions.delete(id);
+          link.subscriptions.delete(id);
           send(connection, { type: 'closed', worldId: id });
         },
       });
       if (!unsubscribe) throw new Error('World is unavailable.');
-      subscriptions.set(id, unsubscribe);
+      link.subscriptions.set(id, unsubscribe);
       return;
     }
     case 'unsubscribe':
-      subscriptions.get(id)?.();
-      subscriptions.delete(id);
+      link.subscriptions.get(id)?.();
+      link.subscriptions.delete(id);
   }
 }
 
-function connect() {
+function connect(link: GatewayLink) {
   if (stopping) return;
-  const connection = new WebSocket(gateway, {
+  const connection = new WebSocket(link.target, {
     headers: { authorization: 'Bearer ' + secret, 'x-ecotone-worker-id': workerId },
     handshakeTimeout: 5000, maxPayload: 8192,
   });
-  currentConnection = connection;
-  const subscriptions = new Map<string, () => void>();
+  link.socket = connection;
   let heartbeat: NodeJS.Timeout;
   function checkGatewayHeartbeat() {
     clearTimeout(heartbeat);
     heartbeat = setTimeout(() => connection.terminate(), 25_000);
   }
   connection.on('open', () => {
-    reconnectDelay = 1000;
+    link.reconnectDelay = 1000;
     checkGatewayHeartbeat();
     send(connection, { type: 'ready', worlds: worlds.worldIds(), load: readLoad() });
   });
@@ -99,43 +101,52 @@ function connect() {
     try { request = JSON.parse(data.toString()) as WorkerRequest; }
     catch { connection.terminate(); return; }
     try {
-      const value = await executeCommand(connection, subscriptions, request.command);
+      const value = await executeCommand(link, connection, request.command);
       send(connection, { type: 'result', requestId: request.requestId, ok: true, value: value ?? undefined });
     } catch {
       send(connection, { type: 'result', requestId: request.requestId, ok: false });
     }
   });
-  connection.on('error', error => console.error('Gateway connection:', error.message));
+  connection.on('error', error => console.error(`Gateway connection (${link.target.host}):`, error.message));
   connection.on('close', () => {
     clearTimeout(heartbeat);
-    for (const unsubscribe of subscriptions.values()) unsubscribe();
+    if (link.socket === connection) link.socket = undefined;
+    for (const unsubscribe of link.subscriptions.values()) unsubscribe();
+    link.subscriptions.clear();
     if (!stopping) {
-      reconnect = setTimeout(connect, reconnectDelay + Math.random() * 500);
-      reconnectDelay = Math.min(reconnectDelay * 2, 15_000);
+      link.reconnect = setTimeout(() => connect(link), link.reconnectDelay + Math.random() * 500);
+      link.reconnectDelay = Math.min(link.reconnectDelay * 2, 15_000);
     }
   });
 }
 
 const health = createServer((request, response) => {
+  const gatewaysConnected = links.filter(link => link.socket?.readyState === WebSocket.OPEN).length;
   if (request.method === 'GET' && request.url === '/metrics') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ workerId, worlds: worlds.worldIds().length, ...readLoad() }));
+    response.end(JSON.stringify({
+      workerId, worlds: worlds.worldIds().length, gatewaysConnected, gatewaysConfigured: links.length, ...readLoad(),
+    }));
     return;
   }
   if (request.method !== 'GET' || request.url !== '/health') { response.writeHead(404).end(); return; }
-  const connected = currentConnection?.readyState === WebSocket.OPEN && !stopping;
+  const connected = gatewaysConnected > 0 && !stopping;
   response.writeHead(connected ? 200 : 503, { 'Content-Type': 'application/json' });
-  response.end(JSON.stringify({ ok: connected, worlds: worlds.worldIds().length }));
+  response.end(JSON.stringify({ ok: connected, worlds: worlds.worldIds().length, gatewaysConnected }));
 });
 
 async function stop() {
   if (stopping) return;
   stopping = true;
-  clearTimeout(reconnect);
-  if (currentConnection) send(currentConnection, { type: 'draining' });
+  for (const link of links) {
+    clearTimeout(link.reconnect);
+    if (link.socket) send(link.socket, { type: 'draining' });
+  }
   health.close();
   try { await worlds.close(); }
-  finally { currentConnection?.terminate(); }
+  finally {
+    for (const link of links) link.socket?.terminate();
+  }
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => { void stop().catch(error => { console.error(error); process.exitCode = 1; }); });
@@ -144,5 +155,5 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 await worlds.checkDatabaseConnection();
 if (!stopping) {
   health.listen(Number(process.env.PORT ?? 4174), process.env.HOST ?? (process.env.RENDER ? '0.0.0.0' : '127.0.0.1'));
-  connect();
+  for (const link of links) connect(link);
 }

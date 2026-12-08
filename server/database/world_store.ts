@@ -144,8 +144,12 @@ async function prepareWorldTables(pool: Pool): Promise<void> {
       );
       ALTER TABLE ecotone_bot_history ADD COLUMN IF NOT EXISTS bot_id text GENERATED ALWAYS AS (entry->>'botId') STORED;
       CREATE INDEX IF NOT EXISTS ecotone_bot_history_bot ON ecotone_bot_history(world_id, bot_id, event_id DESC);
+      CREATE TABLE IF NOT EXISTS ecotone_gateway_leader (
+        role text PRIMARY KEY, leader_id text NOT NULL, lease_until timestamptz NOT NULL
+      );
       ALTER TABLE ecotone_worlds ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ecotone_bot_history ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ecotone_gateway_leader ENABLE ROW LEVEL SECURITY;
     `);
     await client.query('COMMIT');
   } catch (error) {
@@ -166,6 +170,36 @@ export function createWorldStores(connectionString?: string, workerId?: string) 
         SELECT id, owner_id FROM ecotone_worlds WHERE owner_until > clock_timestamp()
       `);
       return new Map(rows.map(row => [row.id, row.owner_id]));
+    },
+    async claimPlacementLeadership(leaderId: string, leaseMs = 5000): Promise<boolean> {
+      if (!pool) throw new Error('Worker routing requires PostgreSQL.');
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const lock = await client.query<{ pg_try_advisory_xact_lock: boolean }>('SELECT pg_try_advisory_xact_lock(60978202)');
+        if (!lock.rows[0]?.pg_try_advisory_xact_lock) {
+          await client.query('ROLLBACK');
+          return false;
+        }
+        const claimed = await client.query(`
+          INSERT INTO ecotone_gateway_leader (role, leader_id, lease_until)
+          VALUES ('placement', $1, clock_timestamp() + ($2 * interval '1 millisecond'))
+          ON CONFLICT (role) DO UPDATE
+            SET leader_id = EXCLUDED.leader_id, lease_until = EXCLUDED.lease_until
+            WHERE ecotone_gateway_leader.leader_id = $1
+               OR ecotone_gateway_leader.lease_until <= clock_timestamp()
+          RETURNING leader_id
+        `, [leaderId, leaseMs]);
+        await client.query('COMMIT');
+        return Boolean(claimed.rowCount);
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally { client.release(); }
+    },
+    async releasePlacementLeadership(leaderId: string): Promise<void> {
+      if (!pool) return;
+      await pool.query("DELETE FROM ecotone_gateway_leader WHERE role='placement' AND leader_id=$1", [leaderId]);
     },
     async summaries(limit?: number, offset = 0, search?: string) {
       if (!pool) throw new Error('Stored summaries require PostgreSQL.');

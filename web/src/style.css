@@ -118,7 +118,7 @@ h4 {font-size:13px;margin:12px 0 4px}
 .landing_veil {position:fixed;inset:0;pointer-events:none;background:linear-gradient(105deg,light-dark(rgba(246,242,229,0.80),rgba(16,24,15,0.78)) 0%,light-dark(rgba(242,237,221,0.46),rgba(19,28,18,0.48)) 52%,light-dark(rgba(246,242,229,0.74),rgba(16,24,15,0.72)) 100%)}
 .landing_watermarks {position:fixed;inset:0;pointer-events:none;user-select:none;overflow:hidden}
 .watermark_hud,.watermark_bubble>div,.watermark_inspector>div {background:var(--paper-glass);backdrop-filter:blur(6px);color:var(--ink)}
-.watermark_hud {position:absolute;top:92px;right:36px;opacity:.42;border-radius:999px;padding:7px 14px;font-size:13px;font-weight:500;font-variant-numeric:tabular-nums;animation:floatSlow 7s ease-in-out infinite}
+.watermark_hud {position:absolute;top:88px;right:36px;opacity:.42;border-radius:999px;padding:7px 14px;font-size:13px;font-weight:500;font-variant-numeric:tabular-nums;animation:floatSlow 7s ease-in-out infinite}
 .watermark_bubble {position:absolute;bottom:28px;left:36px;opacity:.48;display:flex;align-items:flex-end;gap:10px;animation:floatSlow 8.5s ease-in-out 1.6s infinite}
 .watermark_bubble img {width:30px;height:44px;image-rendering:pixelated}
 .watermark_bubble>div {border-radius:16px;padding:8px 14px;font-size:13px;font-weight:500;max-width:260px}
@@ -127,7 +127,7 @@ h4 {font-size:13px;margin:12px 0 4px}
 .watermark_inspector strong {font:500 15px/1.2 Georgia,serif}
 .watermark_inspector p {color:var(--muted);font-size:13px;font-weight:500}
 .watermark_inspector img {width:30px;height:44px;image-rendering:pixelated}
-@media(max-width:899px){.landing_watermarks{display:none}}
+@media(max-width:1199px),(max-height:820px){.landing_watermarks{display:none}}
 @media(prefers-reduced-motion:reduce){.watermark_hud,.watermark_bubble,.watermark_inspector{animation:none}}
 
 .landing_foreground {position:relative;z-index:1;width:100%;max-width:1200px;margin:0 auto;min-height:100dvh;display:flex;flex-direction:column}
@@ -137,6 +137,7 @@ h4 {font-size:13px;margin:12px 0 4px}
 .landing_nav {display:flex;flex-wrap:wrap;align-items:center;gap:10px}
 .user_badge {padding:7px 12px;border-radius:10px;font-size:14px;font-weight:500;background:var(--wash-glass);color:var(--muted)}
 .landing_content {flex:1;display:flex;align-items:center;padding:18px 28px 36px}
+@media(min-width:1200px) and (min-height:821px){.landing_content{padding-bottom:112px}}
 .landing_grid {width:100%;display:grid;grid-template-columns:1fr;gap:32px;align-items:center}
 @media(min-width:900px){.landing_grid{grid-template-columns:1.05fr .95fr;gap:44px}}
 

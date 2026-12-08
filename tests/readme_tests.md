@@ -10,10 +10,10 @@ Headless tests for autonomous work, restart recovery, compost credit, and retryi
 
 `household_resilience.test.ts` checks specialization, supply shocks, workshop recovery, and paired invention-enabled/control simulations.
 
-Run `ECOTONE_CLUSTER_TEST_DATABASE_URL='<disposable PostgreSQL URL>' npm run test:cluster` for the gateway and worker integration test. It starts separate Node processes, checks authorization and live viewing, adds a worker, and verifies recovery after shutdown and after a killed worker's lease expires. Use a fresh test database.
+Run `ECOTONE_CLUSTER_TEST_DATABASE_URL='<disposable PostgreSQL URL>' npm run test:cluster` for the gateway and worker integration suite. It starts separate Node processes, checks authorization, worker rebalancing, worker crash lease recovery, and a multi-gateway mesh failover test (two gateways sharing two workers with PostgreSQL placement leader election and standby stream continuity after leader kill). Use a fresh test database.
 
 `atlas_cache.test.ts` checks shared refreshes, expiry, registration invalidation, and retrying a failed refresh.
 
 `three_accounts.test.ts` exercises deferred account registration, custom ecosystem creation (2–5 bots), input validation, skill assignment controls, read-only spectating, cross-account isolation, and restart persistence across three accounts.
 
-`engineering_fixes.test.ts` verifies IPv6 `/64` + LRU rate-limiter eviction, structural `tileEqual` diffing, view memoization, bounded RAM history with DB fallback pagination, dirty-gated lease renewals, paginated/filtered `/api/atlas`, and `/metrics`.
+`engineering_fixes.test.ts` verifies IPv6 `/64` + LRU rate-limiter eviction, trusted proxy WebSocket IP extraction + `ping` keepalive, `parseGatewayTargets`, structural `tileEqual` diffing, view memoization, bounded RAM history with DB fallback pagination, dirty-gated lease renewals, paginated/filtered `/api/atlas`, `/favicon.ico`, and `/metrics`.

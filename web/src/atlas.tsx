@@ -4,6 +4,17 @@ import { worldLink } from './connection/accounts.js';
 
 const pageSize = 12;
 
+async function fetchWithRetry(url: string, signal: AbortSignal): Promise<Response> {
+  try {
+    const response = await fetch(url, { signal });
+    if (response.status < 500 || signal.aborted) return response;
+  } catch (error) {
+    if (signal.aborted) throw error;
+  }
+  await new Promise(resolve => setTimeout(resolve, 350));
+  return fetch(url, { signal });
+}
+
 export function useWorldMeta(worldId: string, enabled: boolean) {
   const [world, setWorld] = useState<AtlasWorld>();
   const [missing, setMissing] = useState(false);
@@ -14,7 +25,7 @@ export function useWorldMeta(worldId: string, enabled: boolean) {
     setMissing(false);
     void (async () => {
       try {
-        const response = await fetch('/api/atlas/' + encodeURIComponent(worldId), { signal: controller.signal });
+        const response = await fetchWithRetry('/api/atlas/' + encodeURIComponent(worldId), controller.signal);
         if (controller.signal.aborted) return;
         if (response.status === 404) { setMissing(true); return; }
         if (response.ok) setWorld(await response.json() as AtlasWorld);
@@ -42,7 +53,7 @@ export function Atlas() {
     async function load() {
       try {
         const search = new URLSearchParams({ page: String(page), limit: String(pageSize), ...(query ? { q: query } : {}) });
-        const response = await fetch('/api/atlas?' + search.toString(), { signal: controller.signal });
+        const response = await fetchWithRetry('/api/atlas?' + search.toString(), controller.signal);
         if (!response.ok) throw new Error();
         const next = await response.json() as AtlasPage;
         if (!controller.signal.aborted) {

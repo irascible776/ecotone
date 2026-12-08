@@ -1,6 +1,7 @@
 import { WebSocket, WebSocketServer } from 'ws';
 import type { Server } from 'node:http';
 import type { Tile, WorldMessage, WorldView } from '../../shared/protocol.js';
+import { forwardedClientIp } from './rate_limit.js';
 
 type Viewer = { send: (message: WorldMessage) => void; close: () => void };
 export type SubscribeToWorld = (worldId: string, viewer: Viewer) => (() => void) | undefined;
@@ -76,22 +77,50 @@ export class WorldFeed {
   }
 }
 
-export function createLiveWorld(server: Server, subscribe: AsyncSubscribeToWorld, allowUpgrade?: (ip: string) => boolean) {
+export type LiveWorldOptions = {
+  trustProxy?: boolean;
+  pingIntervalMs?: number;
+};
+
+export function createLiveWorld(
+  server: Server,
+  subscribe: AsyncSubscribeToWorld,
+  allowUpgrade?: (ip: string) => boolean,
+  options: LiveWorldOptions = {},
+) {
   const channel = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   const roomSizes = new Map<string, number>();
   const encoded = new WeakMap<WorldMessage, string>();
+  const alive = new WeakSet<WebSocket>();
   const stats = { snapshotsSent: 0, updatesSent: 0, snapshotBytes: 0, deltaBytes: 0, droppedSlowViewers: 0 };
+  const trustProxy = options.trustProxy ?? false;
+  const pingIntervalMs = options.pingIntervalMs ?? 15_000;
+  const heartbeat = pingIntervalMs > 0 ? setInterval(() => {
+    for (const client of channel.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (!alive.has(client)) {
+        client.terminate();
+        continue;
+      }
+      alive.delete(client);
+      client.ping();
+    }
+  }, pingIntervalMs) : undefined;
+  heartbeat?.unref();
 
   server.on('upgrade', (request, socket, head) => {
     let url: URL;
     try { url = new URL(request.url ?? '/', 'http://localhost'); }
     catch { socket.destroy(); return; }
     if (url.pathname !== '/live') return;
-    if (allowUpgrade && !allowUpgrade(request.socket.remoteAddress ?? 'unknown')) { socket.destroy(); return; }
+    const clientIp = forwardedClientIp(request.socket.remoteAddress, request.headers['x-forwarded-for'], trustProxy);
+    if (allowUpgrade && !allowUpgrade(clientIp)) { socket.destroy(); return; }
     if (channel.clients.size >= 160) { socket.destroy(); return; }
     channel.handleUpgrade(request, socket, head, client => {
+      alive.add(client);
       const worldId = url.searchParams.get('world') ?? 'alder-basin';
       const viewers = roomSizes.get(worldId) ?? 0;
+      client.on('pong', () => alive.add(client));
       client.on('error', () => client.terminate());
       client.on('message', () => client.close(1008, 'Live viewing is read-only'));
       if (viewers >= 40) { client.close(1013, 'World viewer limit reached'); return; }
@@ -160,6 +189,7 @@ export function createLiveWorld(server: Server, subscribe: AsyncSubscribeToWorld
       };
     },
     close() {
+      if (heartbeat) clearInterval(heartbeat);
       for (const client of channel.clients) client.terminate();
       channel.close();
     },

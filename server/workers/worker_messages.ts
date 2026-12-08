@@ -34,3 +34,23 @@ export function readWorkerSecret() {
   if (!secret || !/^[A-Za-z0-9_-]{32,128}$/.test(secret)) throw new Error('Set WORKER_SECRET to a random secret of at least 32 characters.');
   return secret;
 }
+
+const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** Parses comma-separated GATEWAY_URLS (falling back to GATEWAY_URL) into deduplicated WebSocket endpoints. */
+export function parseGatewayTargets(gatewayUrlsEnv?: string, gatewayUrlEnv?: string): URL[] {
+  const configured = (gatewayUrlsEnv ?? '').split(',').map(part => part.trim()).filter(Boolean);
+  const rawList = configured.length ? configured : (gatewayUrlEnv?.trim() ? [gatewayUrlEnv.trim()] : []);
+  if (!rawList.length) throw new Error('Workers require DATABASE_URL and GATEWAY_URL or GATEWAY_URLS.');
+  const unique = new Map<string, URL>();
+  for (const raw of rawList) {
+    const target = new URL(workerPath, raw);
+    if (target.protocol === 'https:') target.protocol = 'wss:';
+    if (target.protocol === 'http:' && localHosts.has(target.hostname)) target.protocol = 'ws:';
+    if (target.protocol !== 'wss:' && !(target.protocol === 'ws:' && localHosts.has(target.hostname))) {
+      throw new Error('Use an HTTPS gateway URL outside local development.');
+    }
+    unique.set(target.href, target);
+  }
+  return [...unique.values()];
+}

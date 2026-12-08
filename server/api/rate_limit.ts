@@ -1,3 +1,18 @@
+/** Extracts the rightmost trusted X-Forwarded-For IP when behind one proxy hop, or falls back to socket remoteAddress. */
+export function forwardedClientIp(
+  remoteAddress: string | undefined,
+  forwardedFor: string | string[] | undefined,
+  trustProxy: boolean,
+): string {
+  if (trustProxy && forwardedFor !== undefined) {
+    const raw = Array.isArray(forwardedFor) ? forwardedFor.join(',') : forwardedFor;
+    const hops = raw.split(',').map(part => part.trim()).filter(Boolean);
+    const client = hops.at(-1);
+    if (client) return client;
+  }
+  return remoteAddress || 'unknown';
+}
+
 /** Normalizes IPv4-mapped addresses and groups IPv6 clients by /64 prefix. */
 export function rateLimitKey(raw: string): string {
   const ip = (raw.startsWith('::ffff:') ? raw.slice(7) : raw).split('%')[0];

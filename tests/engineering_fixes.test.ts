@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { WebSocket } from 'ws';
 import { createWorld } from '../game/world.js';
 import { advanceWorld } from '../game/actions.js';
 import type { AtlasPage, AtlasWorld, HistoryEntry } from '../shared/protocol.js';
-import { allowRequests, rateLimitKey } from '../server/api/rate_limit.js';
-import { tileEqual } from '../server/api/live_world.js';
+import { allowRequests, forwardedClientIp, rateLimitKey } from '../server/api/rate_limit.js';
+import { createLiveWorld, tileEqual } from '../server/api/live_world.js';
 import type { WorldStore } from '../server/database/world_store.js';
 import { WorldRuntime } from '../server/scheduler/world_scheduler.js';
+import { parseGatewayTargets } from '../server/workers/worker_messages.js';
 
 const integrationPort = 49479;
 const baseUrl = 'http://127.0.0.1:' + integrationPort;
@@ -215,6 +218,10 @@ test('HTTP API keeps legacy /api/atlas array, supports paginated/filtered /api/a
     const missing = await fetch(baseUrl + '/api/atlas/does-not-exist');
     assert.equal(missing.status, 404);
 
+    const favicon = await fetch(baseUrl + '/favicon.ico');
+    assert.equal(favicon.status, 200);
+    assert.ok((favicon.headers.get('content-type') ?? '').includes('svg'));
+
     const metricsRes = await fetch(baseUrl + '/metrics');
     assert.equal(metricsRes.status, 200);
     const metrics = await metricsRes.json() as { mode: string; worldsKnown: number; eventLoopLagMs: { p99: number }; memoryMb: { rss: number }; local: { worlds: number } };
@@ -226,6 +233,63 @@ test('HTTP API keeps legacy /api/atlas array, supports paginated/filtered /api/a
   } finally {
     await stopChild(child);
     await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('parseGatewayTargets supports deduplicated GATEWAY_URLS, GATEWAY_URL fallback, and TLS checks', () => {
+  const mesh = parseGatewayTargets('https://g1.example.com, http://127.0.0.1:4173, https://g1.example.com/');
+  assert.deepEqual(mesh.map(url => url.href), [
+    'wss://g1.example.com/internal/worker',
+    'ws://127.0.0.1:4173/internal/worker',
+  ]);
+  const single = parseGatewayTargets(undefined, 'http://localhost:4173');
+  assert.deepEqual(single.map(url => url.href), ['ws://localhost:4173/internal/worker']);
+  assert.throws(() => parseGatewayTargets('', ''), /GATEWAY_URL or GATEWAY_URLS/);
+  assert.throws(() => parseGatewayTargets('http://insecure.example.com'), /Use an HTTPS gateway URL/);
+});
+
+test('forwardedClientIp and createLiveWorld rate-limit per proxy IP and send WS keepalive pings', { timeout: 10000 }, async () => {
+  assert.equal(forwardedClientIp('10.0.0.2', '198.51.100.1, 203.0.113.9', true), '203.0.113.9');
+  assert.equal(forwardedClientIp('10.0.0.2', '198.51.100.1, 203.0.113.9', false), '10.0.0.2');
+  assert.equal(forwardedClientIp('::ffff:127.0.0.1', undefined, true), '::ffff:127.0.0.1');
+
+  const server = createServer();
+  const allow = allowRequests(1, 10_000);
+  let pingsReceived = 0;
+  const live = createLiveWorld(
+    server,
+    () => () => {},
+    ip => allow(rateLimitKey(ip)),
+    { trustProxy: true, pingIntervalMs: 35 },
+  );
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const wsUrl = `ws://127.0.0.1:${address.port}/live?world=alder-basin`;
+  const opened: WebSocket[] = [];
+  try {
+    const first = new WebSocket(wsUrl, { headers: { 'x-forwarded-for': '203.0.113.10' } });
+    opened.push(first);
+    first.on('ping', () => { pingsReceived++; });
+    await once(first, 'open');
+
+    // Same forwarded client hits limit=1 and must be rejected; distinct forwarded IP must succeed
+    const blocked = new WebSocket(wsUrl, { headers: { 'x-forwarded-for': '203.0.113.10' } });
+    opened.push(blocked);
+    await once(blocked, 'error').catch(() => {});
+
+    const distinct = new WebSocket(wsUrl, { headers: { 'x-forwarded-for': '203.0.113.11' } });
+    opened.push(distinct);
+    await once(distinct, 'open');
+
+    const pingUntil = Date.now() + 1000;
+    while (pingsReceived < 2 && Date.now() < pingUntil) await delay(20);
+    assert.ok(pingsReceived >= 2, `expected server WS pings, got ${pingsReceived}`);
+    assert.equal(first.readyState, WebSocket.OPEN);
+  } finally {
+    for (const sock of opened) if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) sock.terminate();
+    live.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 

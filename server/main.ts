@@ -17,6 +17,10 @@ import { isSpecialistSkill, skills, startingRoles, startingSpecialistSkills, typ
 const legacyId = 'alder-basin';
 const app = express();
 const server = createServer(app);
+// Match Render/Cloudflare upstream idle keep-alive (>60s) so persistent connections don't race proxy pooling.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+const trustProxy = Boolean(process.env.RENDER) || process.env.TRUST_PROXY === '1';
 const host = process.env.HOST ?? (process.env.RENDER ? '0.0.0.0' : '127.0.0.1');
 const localOnly = host === '127.0.0.1' || host === '::1' || host === 'localhost';
 const secureCookies = Boolean(process.env.RENDER) || process.env.SECURE_COOKIES === '1';
@@ -30,7 +34,9 @@ const accounts = connectionString ? new PostgreSqlAccounts(connectionString) :
     localOnly && process.env.ADOPT_LOCAL_WORLD === '1');
 const directory = new Map<string, WorldOwner | undefined>([[legacyId, undefined]]);
 const unknownWorlds = new Map<string, number>();
-const router = gatewayMode ? new WorldRouter(server, connectionString!, readWorkerSecret(), () => directory.keys()) : undefined;
+const router = gatewayMode
+  ? new WorldRouter(server, connectionString!, readWorkerSecret(), () => directory.keys(), { refreshWorlds: syncDirectory })
+  : undefined;
 const localWorlds = gatewayMode ? undefined : new WorkerWorlds(connectionString);
 const worlds: WorldAccess = router ?? localWorlds!;
 const atlasCache = router ? new AtlasCache(loadAtlas) : undefined;
@@ -80,13 +86,14 @@ const live = createLiveWorld(
     return worlds.subscribe(id, viewer);
   },
   ip => allowLiveUpgrade(rateLimitKey(ip)),
+  { trustProxy },
 );
 server.on('upgrade', (request, socket) => {
   if (request.url?.split('?')[0] !== '/live' && (!router || request.url !== workerPath)) socket.destroy();
 });
 let stopping = false;
 
-if (process.env.RENDER) app.set('trust proxy', 1);
+if (trustProxy) app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use('/api', (request, response, next) => {
   response.setHeader('Cache-Control', 'no-store');
@@ -136,7 +143,7 @@ function parseEcosystemSetup(body: unknown): EcosystemSetup | undefined {
 
 app.get('/health', (_request, response) => {
   response.json({ ok: true, worldReady: router ? router.worldReady(legacyId) : localWorlds?.worldIds().includes(legacyId),
-    ...(router && { workers: router.readyWorkers() }) });
+    ...(router && { workers: router.readyWorkers(), placementLeader: router.isPlacementLeader(), routerId: router.routerId }) });
 });
 app.get('/metrics', (_request, response) => {
   const memory = process.memoryUsage();
@@ -156,7 +163,7 @@ app.get('/metrics', (_request, response) => {
     },
     live: live.metrics(),
     ...(atlasCache ? { atlasCache: atlasCache.metrics() } : {}),
-    ...(router ? { workers: router.telemetry() } : {}),
+    ...(router ? { workers: router.telemetry(), placementLeader: router.isPlacementLeader(), routerId: router.routerId } : {}),
     ...(localStats ? { local: localStats } : {}),
   });
 });
@@ -327,6 +334,7 @@ app.post(['/api/bots/:id/skill', '/api/worlds/:worldId/bots/:id/skill'], async (
     response.json({ ok: true });
   } catch { response.sendStatus(503); }
 });
+app.get('/favicon.ico', (_request, response) => response.redirect(301, '/favicon.svg'));
 app.use(express.static(resolve('dist/web')));
 app.use((error: { status?: number }, _request: Request, response: Response, _next: express.NextFunction) => {
   const status = error.status === 400 || error.status === 413 ? error.status : 503;

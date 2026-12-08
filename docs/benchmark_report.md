@@ -84,8 +84,19 @@ Triggered by manually suspending **`ecotone-w1`** in Render Dashboard while `16`
 
 ## 5. End-to-End Chrome Browser QA Summary
 Verified live on `https://ecotone-gateway.onrender.com` with Google Chrome DevTools:
-- **Landing page:** Assets/sprites loaded (`200`); noted non-blocking `/favicon.ico` `404` and bottom-left `.watermark_bubble` text overlap with `"Watch Alder Basin live without an account →"`.
+- **Landing page:** Assets/sprites loaded (`200`); initially flagged `/favicon.ico` `404` and `.watermark_bubble` text overlap on shorter desktop viewports, subsequently resolved in `web/public/favicon.svg`, `web/index.html`, and `web/src/style.css` (alongside `15s` WS `ping` keepalive, `keepAliveTimeout = 65_000`, `x-forwarded-for` WS rate-limit parsing, and `web/src/atlas.tsx` transient fetch retry).
 - **World Atlas (`/?view=atlas`):** Confirmed `32` public ecosystems, `Page 1 ↔ Page 2` pagination, search filtering (`Bench Basin 015`), and direct open of world #15 (`/?world=bench-world-015`).
 - **Alder Basin (`/?world=alder-basin`):** Verified live 40×40 PixiJS map movement, bounded scrollable `Bot inspector`, `"View more"`, and indexed `"Load older actions"` pagination.
 - **Owner signup & persistence:** Registered `@qarendercheck`, created 3-bot colony `QA Hollow`, changed `Rowan`'s primary skill to `fisher` (`POST /api/worlds/.../bots/bot-1/skill [200]`), reloaded page, and verified `fisher` skill, `fisher XP`, `"Player assigned fisher."` history entry, and active fishing behavior persisted cleanly.
+
+---
+
+## 6. Multi-Gateway Mesh & Leader Failover Verification (Isolated Local PostgreSQL 16)
+Executed via `npm run test:cluster` against a clean disposable PostgreSQL 16 instance (`tests/cluster.integration.ts`):
+- **Single-gateway rebalancing & 45s lease crash recovery:** Passed in **`49.57 s`** (`6/6` worlds rebalanced across `w1`/`w2`/`w3` and reclaimed by single surviving worker after `SIGKILL`).
+- **2-Gateway Mesh (`G1` + `G2` ↔ `w1` + `w2`) + Placement Leader Failover:** Passed in **`9.37 s`**:
+  - Both Gateways attached cleanly to both workers (`workers = 2` on both `/health` checks) with exactly `1` elected placement leader (`ecotone_gateway_leader` + `pg_try_advisory_xact_lock`).
+  - Session created on `G1` authenticated `POST .../skill` sent to standby `G2` (`200 OK`), and the live update streamed simultaneously to WebSocket viewers connected to both `G1` and `G2`.
+  - After `SIGKILL` crashed the active placement leader, the standby Gateway kept all worker links and live viewer streams open uninterrupted (`standbyClosed = false`), reclaimed `placementLeader = true`, and provisioned new worlds cleanly.
+
 
