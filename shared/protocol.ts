@@ -2,9 +2,23 @@ export const worldSize = 40;
 export const tileSize = 16;
 export const specialistSkills = ["farmer", "builder", "lumberjack", "fisher", "toolmaker"] as const;
 export const skills = [...specialistSkills, "gatherer"] as const;
+export const startingRoles = ["farmer", "builder", "lumberjack", "fisher", "gatherer"] as const;
+export const startingSpecialistSkills = ["farmer", "builder", "lumberjack", "fisher"] as const;
 export type SpecialistSkill = (typeof specialistSkills)[number];
 export type Skill = (typeof skills)[number];
+export type StartingRole = (typeof startingRoles)[number];
+export type StartingSpecialistSkill = (typeof startingSpecialistSkills)[number];
 export type Sex = "male" | "female";
+export type StarterBotInput = {
+  name?: string;
+  sex: Sex;
+  skill: StartingRole;
+  additionalSkills?: StartingSpecialistSkill[];
+};
+export type EcosystemSetup = {
+  name?: string;
+  bots: StarterBotInput[];
+};
 export type BotBirth = {
   parents: [{ id: string; name: string }, { id: string; name: string }];
   inheritedSkills: SpecialistSkill[];
@@ -96,5 +110,6 @@ export type WorldView = {
 export type WorldUpdate = Omit<WorldView, "id" | "tiles"> & { tiles: [number, Tile][] };
 export type WorldMessage = { type: "snapshot"; world: WorldView } | { type: "update"; world: WorldUpdate; baseRevision: number };
 
-export type WorldOwner = { username: string; worldId: string };
+export type WorldOwner = { username: string; worldId: string; worldName?: string };
+export type SessionOwner = { username: string; worldId: string | null; worldName?: string };
 export type AtlasWorld = { id: string; name: string; owner?: string; population?: number; day?: number };

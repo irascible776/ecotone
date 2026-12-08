@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { WorldOwner } from '../../shared/protocol.js';
+import type { SessionOwner } from '../../shared/protocol.js';
 import { AccountNav } from './connection/accounts.js';
 import { useLiveWorld } from './connection/live_world.js';
 import { BotInspector } from './bot_inspector/bot_inspector.js';
 import { Atlas, useAtlas } from './atlas.js';
+import { LandingPage } from './landing/landing_page.js';
 import './style.css';
 
 const WorldMap = lazy(() => import('./map/world_map.js').then(module => ({ default: module.WorldMap })));
@@ -44,25 +45,32 @@ function WorldScreen({ id, name, canEdit }: { id: string; name: string; canEdit:
 function Ecotone() {
   const params = new URLSearchParams(location.search);
   const isAtlas = params.get('view') === 'atlas';
-  const worldId = params.get('world') ?? 'alder-basin';
-  const [owner, setOwner] = useState<WorldOwner | null>(null);
+  const requestedWorld = params.get('world');
+  const isLanding = !isAtlas && requestedWorld === null;
+  const worldId = requestedWorld ?? 'alder-basin';
+  const [owner, setOwner] = useState<SessionOwner | null>(null);
   const { worlds, error } = useAtlas(isAtlas);
   useEffect(() => {
     const controller = new AbortController();
     void (async () => {
       try {
         const response = await fetch('/api/session', { signal: controller.signal });
-        if (response.ok && !controller.signal.aborted) setOwner((await response.json() as { owner: WorldOwner | null }).owner);
+        if (response.ok && !controller.signal.aborted) setOwner((await response.json() as { owner: SessionOwner | null }).owner);
       } catch { /* Public viewing remains available if the session cannot load. */ }
     })();
     return () => controller.abort();
   }, []);
   const entry = worlds?.find(world => world.id === worldId);
-  return <main className="shell">
-    <AccountNav owner={owner} />
-    {isAtlas ? <Atlas worlds={worlds} error={error} /> : worlds && !entry ?
+  const worldName = entry?.name ?? (worldId === 'alder-basin' ? 'Alder Basin' : 'Colony');
+  useEffect(() => {
+    document.title = isLanding ? 'Ecotone' : isAtlas ? 'Ecotone · World atlas' : 'Ecotone · ' + worldName;
+  }, [isLanding, isAtlas, worldName]);
+  return <main className={isLanding ? 'landing_shell' : 'shell'}>
+    {!isLanding && <AccountNav owner={owner} activeView={isAtlas ? 'atlas' : owner?.worldId === worldId ? 'world' : undefined} />}
+    {isLanding ? <LandingPage owner={owner} worlds={worlds} onOwnerChange={setOwner} /> :
+      isAtlas ? <Atlas worlds={worlds} error={error} /> : worlds && !entry ?
       <p role="status">World not found. <a href="/?view=atlas">Open the atlas</a>.</p> :
-      <WorldScreen id={worldId} name={entry?.name ?? (worldId === 'alder-basin' ? 'Alder Basin' : 'Colony')} canEdit={owner?.worldId === worldId} />}
+      <WorldScreen id={worldId} name={worldName} canEdit={owner?.worldId === worldId} />}
   </main>;
 }
 

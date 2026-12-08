@@ -1,5 +1,5 @@
 import { householdFoodPlan } from "./household_food_plan.js";
-import { worldSize, type BotView, type ToolKind, type CrossingDiscovery, type CompostLearningView, type CompostLesson, type HistoryEntry, type Point, type SpecialistSkill, type Stock, type Tile, type WorldView, specialistSkills } from "../shared/protocol.js";
+import { worldSize, type BotView, type EcosystemSetup, type ToolKind, type CrossingDiscovery, type CompostLearningView, type CompostLesson, type HistoryEntry, type Point, type SpecialistSkill, type Stock, type Tile, type WorldView, specialistSkills } from "../shared/protocol.js";
 import { gameDay, settings } from "./settings.js";
 import { feelingsAt, personalGoal, startingPersonality, type BotBehavior, type DecisionTrial } from "./bot_behavior.js";
 import type { DeliveryDetour, CrossingPlan } from "./construction_learning.js";
@@ -33,8 +33,8 @@ export type GameEvent =
 export type ScheduledEvent = GameEvent & { due: number; sequence: number };
 export type SkillAssignment = { botId: string; skill: Bot["skill"]; additionalSkills?: SpecialistSkill[] };
 export type World = {
-  formatVersion: 1; id: string; time: number; revision: number; randomSeed: number;
-  tiles: Tile[]; bots: Bot[]; stock: Stock; hall: number;
+  formatVersion: 1; id: string; name?: string; time: number; revision: number; randomSeed: number;
+  tiles: Tile[]; bots: Bot[]; stock: Stock; hall: number; hallCapacity?: number;
   households?: Record<number, Stock>;
   mealsStaggered?: boolean;
   lifespanDays?: number;
@@ -60,7 +60,7 @@ export function botHasSkill(bot: Bot, skill: SpecialistSkill): boolean {
 }
 
 export function colonyBedCount(world: World): number {
-  return settings.hallCapacity + world.tiles.filter(tile => tile.building === "shelter").length * settings.shelterCapacity;
+  return (world.hallCapacity ?? settings.hallCapacity) + world.tiles.filter(tile => tile.building === "shelter").length * settings.shelterCapacity;
 }
 
 export function nextRandom(world: World): number {
@@ -108,10 +108,24 @@ export function addBot(world: World, name: string, skill: Bot["skill"], sex: Bot
   return bot;
 }
 
-export function createWorld(id = "alder-basin"): World {
+function seedFromId(id: string): number {
+  let seed = 90231;
+  for (const ch of id) seed = (Math.imul(seed, 31) + ch.charCodeAt(0)) >>> 0;
+  return seed || 90231;
+}
+
+const starterSpots: Point[] = [{ x: 22, y: 20 }, { x: 13, y: 22 }, { x: 20, y: 23 }, { x: 10, y: 22 }, { x: 18, y: 22 }, { x: 23, y: 21 }];
+const starterAges = [2, 5, 3, 1, 4, 2];
+const starterNames = ["Rowan", "Mina", "Tej", "Ira", "Soren", "Lia"];
+
+export function createWorld(id = "alder-basin", setup?: EcosystemSetup): World {
+  const customName = setup?.name?.trim();
+  const starterBots = setup?.bots.length ? setup.bots : undefined;
   const world: World = {
-    formatVersion: 1, id, time: 0, revision: 0, randomSeed: 90231, tiles: [], bots: [],
-    stock: { food: 8, wood: 0, compost: 2 }, hall: tileIndex(20, 22),
+    formatVersion: 1, id, ...(customName ? { name: customName } : {}), time: 0, revision: 0,
+    randomSeed: setup ? seedFromId(id) : 90231, tiles: [], bots: [],
+    stock: { food: starterBots ? Math.max(6, starterBots.length * 2) : 8, wood: 0, compost: 2 }, hall: tileIndex(20, 22),
+    ...(starterBots && starterBots.length > settings.hallCapacity ? { hallCapacity: starterBots.length } : {}),
     events: [], nextSequence: 1, history: [], nextHistoryId: 1, nextBotId: 1,
     births: 0, households: {}, mealsStaggered: true, lifespanDays: settings.lifespanDays, compostApplied: {}, foodDecisions: {}, shelterDecisions: {}, birthDecisions: [], ownerCommands: {},
   };
@@ -145,10 +159,22 @@ export function createWorld(id = "alder-basin"): World {
   }
   for (const [x,y] of trees) { const tile=world.tiles[tileIndex(x,y)]; if (tile.ground==="grass" && !tile.berries) tile.tree=3; }
 
-  addBot(world, "Rowan", "lumberjack", "female", { x: 22, y: 20 }, 2);
-  addBot(world, "Mina", "farmer", "female", { x: 13, y: 22 }, 5);
-  addBot(world, "Tej", "builder", "male", { x: 20, y: 23 }, 3);
-  addBot(world, "Ira", "gatherer", "male", { x: 10, y: 22 }, 1);
+  if (starterBots) {
+    starterBots.forEach((entry, index) => {
+      const name = entry.name?.trim() || starterNames[index] || `Colonist ${index + 1}`;
+      const pos = starterSpots[index % starterSpots.length];
+      const age = starterAges[index % starterAges.length];
+      const bot = addBot(world, name, entry.skill, entry.sex, pos, age);
+      const extra = specialistSkills.filter(skill => skill !== "toolmaker" && skill !== entry.skill && entry.additionalSkills?.includes(skill));
+      if (extra.length) bot.additionalSkills = extra;
+      bot.behavior = { personality: startingPersonality(bot.id), ownerSelectedSkill: true };
+    });
+  } else {
+    addBot(world, "Rowan", "lumberjack", "female", { x: 22, y: 20 }, 2);
+    addBot(world, "Mina", "farmer", "female", { x: 13, y: 22 }, 5);
+    addBot(world, "Tej", "builder", "male", { x: 20, y: 23 }, 3);
+    addBot(world, "Ira", "gatherer", "male", { x: 10, y: 22 }, 1);
+  }
   scheduleEvent(world, settings.treeRegrowMs, { kind:"new trees" });
   scheduleEvent(world, gameDay, { kind:"new day" });
   return world;

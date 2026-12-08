@@ -13,3 +13,5 @@ Headless tests for autonomous work, restart recovery, compost credit, and retryi
 Run `ECOTONE_CLUSTER_TEST_DATABASE_URL='<disposable PostgreSQL URL>' npm run test:cluster` for the gateway and worker integration test. It starts separate Node processes, checks authorization and live viewing, adds a worker, and verifies recovery after shutdown and after a killed worker's lease expires. Use a fresh test database.
 
 `atlas_cache.test.ts` checks shared refreshes, expiry, registration invalidation, and retrying a failed refresh.
+
+`three_accounts.test.ts` exercises deferred account registration, custom ecosystem creation (2–5 bots), input validation, skill assignment controls, read-only spectating, cross-account isolation, and restart persistence across three accounts.

@@ -1,4 +1,5 @@
 import { advanceWorld } from '../../game/actions.js';
+import type { World } from '../../game/world.js';
 import type { HistoryEntry, Skill, SpecialistSkill, WorldView } from '../../shared/protocol.js';
 import { WorldFeed, type SubscribeToWorld } from '../api/live_world.js';
 import { createWorldStores } from '../database/world_store.js';
@@ -28,6 +29,7 @@ export class WorkerWorlds implements WorldAccess {
 
   open() { return this.stores.open(); }
   checkDatabaseConnection() { return this.stores.checkConnection(); }
+  seedWorld(world: World) { return this.stores.seedWorld(world); }
   worldIds() { return [...this.worlds.keys()]; }
   summary(id: string) { return this.worlds.get(id)?.runtime.summary(); }
 

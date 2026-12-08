@@ -9,7 +9,8 @@ import { FileAccounts, PostgreSqlAccounts } from './database/accounts.js';
 import { WorkerWorlds, type WorldAccess } from './workers/worlds.js';
 import { WorldRouter } from './workers/world_router.js';
 import { readWorkerSecret, workerPath } from './workers/worker_messages.js';
-import { isSpecialistSkill, skills, type AtlasWorld, type Skill, type WorldOwner } from '../shared/protocol.js';
+import { createWorld } from '../game/world.js';
+import { isSpecialistSkill, skills, startingRoles, startingSpecialistSkills, type AtlasWorld, type EcosystemSetup, type SessionOwner, type Skill, type StarterBotInput, type StartingRole, type StartingSpecialistSkill, type WorldOwner } from '../shared/protocol.js';
 
 const legacyId = 'alder-basin';
 const app = express();
@@ -38,7 +39,7 @@ let stopping = false;
 
 async function provisionWorld(id: string) {
   if (localWorlds) await localWorlds.startWorld(id);
-  else router?.placeWorlds();
+  else await router?.ensureWorld(id);
 }
 
 function allowRequests(limit: number, windowMs: number) {
@@ -58,6 +59,7 @@ function allowRequests(limit: number, windowMs: number) {
 const allowApi = allowRequests(100, 10_000);
 const allowSignIn = allowRequests(10, 60_000);
 const allowRegistration = allowRequests(5, 60_000);
+const allowWorldCreation = allowRequests(10, 60_000);
 
 if (process.env.RENDER) app.set('trust proxy', 1);
 app.disable('x-powered-by');
@@ -79,6 +81,34 @@ function credentials(request: Request): { username: string; password: string } |
   if (/^[a-z0-9][a-z0-9_-]{2,23}$/.test(handle)) return { username: handle, password };
 }
 
+function parseEcosystemSetup(body: unknown): EcosystemSetup | undefined {
+  if (!body || typeof body !== 'object') return;
+  const { name, bots } = body as { name?: unknown; bots?: unknown };
+  if (name !== undefined && (typeof name !== 'string' || name.trim().length > 40)) return;
+  if (!Array.isArray(bots) || bots.length < 2 || bots.length > 6) return;
+  const parsedBots: StarterBotInput[] = [];
+  for (const item of bots) {
+    if (!item || typeof item !== 'object') return;
+    const candidate = item as { name?: unknown; sex?: unknown; skill?: unknown; additionalSkills?: unknown };
+    if (candidate.name !== undefined && (typeof candidate.name !== 'string' || candidate.name.trim().length > 24)) return;
+    if (candidate.sex !== 'male' && candidate.sex !== 'female') return;
+    if (!startingRoles.includes(candidate.skill as StartingRole)) return;
+    let additionalSkills: StartingSpecialistSkill[] | undefined;
+    if (candidate.additionalSkills !== undefined) {
+      if (!Array.isArray(candidate.additionalSkills) ||
+          !candidate.additionalSkills.every(skill => startingSpecialistSkills.includes(skill as StartingSpecialistSkill))) return;
+      additionalSkills = startingSpecialistSkills.filter(skill => skill !== candidate.skill && candidate.additionalSkills && (candidate.additionalSkills as unknown[]).includes(skill));
+    }
+    parsedBots.push({
+      ...(candidate.name !== undefined && candidate.name.trim() ? { name: candidate.name.trim() } : {}),
+      sex: candidate.sex,
+      skill: candidate.skill as StartingRole,
+      ...(additionalSkills?.length ? { additionalSkills } : {}),
+    });
+  }
+  return { ...(typeof name === 'string' && name.trim() ? { name: name.trim() } : {}), bots: parsedBots };
+}
+
 app.get('/health', (_request, response) => {
   response.json({ ok: true, worldReady: router ? router.worldReady(legacyId) : localWorlds?.worldIds().includes(legacyId),
     ...(router && { workers: router.readyWorkers() }) });
@@ -88,14 +118,39 @@ app.post('/api/accounts', async (request, response) => {
   if (!allowRegistration(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
   const input = credentials(request);
   if (!input) { response.sendStatus(400); return; }
+  const deferWorld = request.body?.deferWorld === true;
+  if (deferWorld) {
+    const account = await accounts.register({ username: input.username, passwordHash: await hashPassword(input.password), worldId: null });
+    if (!account) { response.sendStatus(409); return; }
+    const owner: SessionOwner = { username: account.username, worldId: null };
+    await signIn(accounts, request, response, owner.username, secureCookies);
+    response.status(201).json({ owner });
+    return;
+  }
   const account = await accounts.register({ username: input.username, passwordHash: await hashPassword(input.password), worldId: 'world-' + randomUUID() });
-  if (!account) { response.sendStatus(409); return; }
-  const owner = { username: account.username, worldId: account.worldId };
+  if (!account || !account.worldId) { response.sendStatus(409); return; }
+  const owner: WorldOwner = { username: account.username, worldId: account.worldId };
   directory.set(owner.worldId, owner);
   atlasCache?.invalidate();
   await provisionWorld(owner.worldId);
   await signIn(accounts, request, response, owner.username, secureCookies);
   response.status(201).json({ owner });
+});
+app.post('/api/worlds', async (request, response) => {
+  if (!allowWorldCreation(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
+  const owner = await currentOwner(accounts, request);
+  if (!owner) { response.sendStatus(401); return; }
+  if (owner.worldId) { response.sendStatus(409); return; }
+  const setup = parseEcosystemSetup(request.body);
+  if (!setup) { response.sendStatus(400); return; }
+  const assigned = await accounts.assignWorld(owner.username, 'world-' + randomUUID(), setup.name);
+  if (!assigned) { response.sendStatus(409); return; }
+  const world = createWorld(assigned.worldId, setup);
+  await (localWorlds ? localWorlds.seedWorld(world) : router!.seedWorld(world));
+  directory.set(assigned.worldId, assigned);
+  atlasCache?.invalidate();
+  await provisionWorld(assigned.worldId);
+  response.status(201).json({ owner: assigned });
 });
 app.post('/api/session', async (request, response) => {
   if (!allowSignIn(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
@@ -103,8 +158,10 @@ app.post('/api/session', async (request, response) => {
   if (!input) { response.sendStatus(400); return; }
   const account = await accounts.findAccount(input.username);
   if (!await passwordMatches(input.password, account?.passwordHash) || !account) { response.sendStatus(401); return; }
-  const owner = { username: account.username, worldId: account.worldId };
-  await provisionWorld(owner.worldId);
+  const owner: SessionOwner = account.worldName ?
+    { username: account.username, worldId: account.worldId, worldName: account.worldName } :
+    { username: account.username, worldId: account.worldId };
+  if (owner.worldId) await provisionWorld(owner.worldId);
   await signIn(accounts, request, response, owner.username, secureCookies);
   response.json({ owner });
 });
@@ -116,7 +173,7 @@ app.delete('/api/session', async (request, response) => {
 async function loadAtlas(): Promise<AtlasWorld[]> {
   const summaries = await router?.summaries();
   return [...directory].map(([id, owner]) => ({
-    id, name: owner ? owner.username + "’s colony" : 'Alder Basin', owner: owner?.username,
+    id, name: owner?.worldName ?? (owner ? owner.username + "’s colony" : 'Alder Basin'), owner: owner?.username,
     ...(summaries?.get(id) ?? localWorlds?.summary(id)),
   }));
 }

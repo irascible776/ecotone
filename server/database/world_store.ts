@@ -1,3 +1,4 @@
+import { access } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { readJsonFile, saveJsonFile } from "./json_file.js";
 import { randomUUID } from "node:crypto";
@@ -143,6 +144,21 @@ export function createWorldStores(connectionString?: string, workerId?: string) 
       if (pool) return new PostgreSqlWorldStore(pool, id, workerId);
       const path = id === 'alder-basin' ? legacyPath : join(dirname(legacyPath), 'worlds', id + '.json');
       return new FileWorldStore(path, id);
+    },
+    async seedWorld(world: World): Promise<void> {
+      if (pool) {
+        await pool.query(
+          `INSERT INTO ecotone_worlds(id, snapshot, population, day) VALUES($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING`,
+          [world.id, JSON.stringify({ ...world, history: [] }), world.bots.length, 1 + Math.floor(world.time / gameDay)]
+        );
+        return;
+      }
+      const path = world.id === 'alder-basin' ? legacyPath : join(dirname(legacyPath), 'worlds', world.id + '.json');
+      try { await access(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') await saveJsonFile(path, world);
+        else throw error;
+      }
     },
     async close() { if (pool) await pool.end(); },
   };

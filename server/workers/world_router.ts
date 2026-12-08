@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Server } from 'node:http';
 import { WebSocketServer } from 'ws';
+import type { World } from '../../game/world.js';
 import type { HistoryEntry, WorldMessage, WorldView } from '../../shared/protocol.js';
 import type { SubscribeToWorld } from '../api/live_world.js';
 import { createWorldStores } from '../database/world_store.js';
@@ -61,6 +62,7 @@ export class WorldRouter implements WorldAccess {
   readyWorkers() { return this.availableWorkers().length; }
   worldReady(id: string) { return Boolean(this.workerFor(id)); }
   summaries() { return this.stores.summaries(); }
+  seedWorld(world: World) { return this.stores.seedWorld(world); }
 
   private availableWorkers() {
     return [...this.workers.values()].filter(worker => worker.worlds && !worker.draining);
@@ -76,11 +78,25 @@ export class WorldRouter implements WorldAccess {
     return worker;
   }
 
-  placeWorlds() {
-    if (this.stopping || this.placement || !this.readyWorkers()) return;
+  placeWorlds(): Promise<void> {
+    if (this.stopping || !this.readyWorkers()) return Promise.resolve();
+    if (this.placement) return this.placement;
     this.placement = this.assignWorlds()
       .catch(error => console.error('World placement:', error.message))
       .finally(() => { this.placement = undefined; });
+    return this.placement;
+  }
+
+  async ensureWorld(worldId: string): Promise<void> {
+    await this.placeWorlds();
+    if (this.stopping || this.workerFor(worldId) || !this.readyWorkers()) return;
+    const leases = await this.stores.activeLeases();
+    if (leases.has(worldId)) return;
+    const destination = this.workersByWorldCount()[0];
+    if (!destination) return;
+    await destination.request({ type: 'start', worldId }).catch(error => {
+      console.error('Unable to start world:', worldId, error.message);
+    });
   }
 
   private workersByWorldCount() {

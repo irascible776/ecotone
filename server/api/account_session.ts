@@ -2,7 +2,7 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { Request, Response } from 'express';
 import type { Accounts } from '../database/accounts.js';
-import type { WorldOwner } from '../../shared/protocol.js';
+import type { SessionOwner } from '../../shared/protocol.js';
 
 const derive = promisify(scrypt);
 const cookieName = 'ecotone_session';
@@ -27,7 +27,7 @@ function sessionHash(request: Request): string | undefined {
   return token && /^[a-f0-9]{64}$/.test(token) ? hashToken(token) : undefined;
 }
 
-export async function currentOwner(accounts: Accounts, request: Request): Promise<WorldOwner | undefined> {
+export async function currentOwner(accounts: Accounts, request: Request): Promise<SessionOwner | undefined> {
   const hash = sessionHash(request);
   return hash ? accounts.ownerForSession(hash) : undefined;
 }

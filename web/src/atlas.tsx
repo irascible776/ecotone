@@ -24,12 +24,18 @@ export function useAtlas(refresh: boolean) {
 
 export function Atlas({ worlds, error }: { worlds?: AtlasWorld[]; error: boolean }) {
   return <section className="atlas" aria-labelledby="atlas_title">
-    <h1 id="atlas_title">World atlas</h1>
+    <div className="atlas_head">
+      <div>
+        <h1 id="atlas_title">World atlas</h1>
+        <p className="atlas_subtitle">Public ecosystems running live on the server · Select any colony to spectate</p>
+      </div>
+    </div>
     {!worlds && !error && <p role="status">Loading colonies…</p>}
     {error && <p role="status">Could not refresh the atlas. Reload to try again.</p>}
     <div className="atlas_grid">{worlds?.map(world => <a className="atlas_world" key={world.id} href={worldLink(world.id)}>
-      <span>{world.name}</span>
+      <strong className="atlas_title_name">{world.name}</strong>
       <small>{world.population === undefined ? 'Connecting' : world.population + ' organisms · Day ' + world.day}</small>
+      <small className="atlas_meta">{world.owner ? '@' + world.owner + ' · Read-only spectate' : 'Public demo · Read-only spectate'}</small>
     </a>)}</div>
   </section>;
 }
