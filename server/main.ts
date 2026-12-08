@@ -5,10 +5,9 @@ import { dirname, join, resolve } from 'node:path';
 import { createLiveWorld } from './api/live_world.js';
 import { currentOwner, hashPassword, passwordMatches, signIn, signOut } from './api/account_session.js';
 import { FileAccounts, PostgreSqlAccounts } from './database/accounts.js';
-import { createWorldStores } from './database/world_store.js';
-import { advanceWorld } from '../game/actions.js';
-import { WorldRuntime } from './scheduler/world_scheduler.js';
-import { WorkerScheduler } from './scheduler/worker_scheduler.js';
+import { WorkerWorlds, type WorldAccess } from './workers/worlds.js';
+import { WorldRouter } from './workers/world_router.js';
+import { readWorkerSecret, workerPath } from './workers/worker_messages.js';
 import { isSpecialistSkill, skills, type AtlasWorld, type Skill, type WorldOwner } from '../shared/protocol.js';
 
 const legacyId = 'alder-basin';
@@ -19,36 +18,25 @@ const localOnly = host === '127.0.0.1' || host === '::1' || host === 'localhost'
 const secureCookies = Boolean(process.env.RENDER) || process.env.SECURE_COOKIES === '1';
 const port = Number(process.env.PORT ?? 4173);
 const connectionString = process.env.DATABASE_URL;
+const gatewayMode = process.argv.includes('--gateway');
+if (gatewayMode && !connectionString) throw new Error('Gateway requires DATABASE_URL.');
 const homeFolder = dirname(resolve(process.env.WORLD_FILE ?? '.local/world.json'));
 const accounts = connectionString ? new PostgreSqlAccounts(connectionString) :
   new FileAccounts(resolve(process.env.ACCOUNT_FILE ?? join(homeFolder, 'accounts.json')),
     localOnly && process.env.ADOPT_LOCAL_WORLD === '1');
-const stores = createWorldStores(connectionString);
-const scheduler = new WorkerScheduler();
-const worlds = new Map<string, WorldRuntime>();
 const directory = new Map<string, WorldOwner | undefined>([[legacyId, undefined]]);
-const opening = new Map<string, Promise<WorldRuntime>>();
-const live = createLiveWorld(server, id => worlds.get(id));
+const router = gatewayMode ? new WorldRouter(server, connectionString!, readWorkerSecret(), () => directory.keys()) : undefined;
+const localWorlds = gatewayMode ? undefined : new WorkerWorlds(connectionString);
+const worlds: WorldAccess = router ?? localWorlds!;
+const live = createLiveWorld(server, (id, viewer) => directory.has(id) ? worlds.subscribe(id, viewer) : undefined);
+server.on('upgrade', (request, socket) => {
+  if (request.url?.split('?')[0] !== '/live' && (!router || request.url !== workerPath)) socket.destroy();
+});
 let stopping = false;
 
-function openWorld(id: string): Promise<WorldRuntime> {
-  const runtime = worlds.get(id);
-  if (runtime) return Promise.resolve(runtime);
-  const existing = opening.get(id);
-  if (existing) return existing;
-  const store = stores.forWorld(id);
-  const load = store.load().then(async world => {
-    if (stopping) throw new Error('Ecotone is closing.');
-    advanceWorld(world, world.time);
-    await store.save(world);
-    if (stopping) throw new Error('Ecotone is closing.');
-    const runtime = new WorldRuntime(world, store, () => live.notify(id), scheduler);
-    worlds.set(id, runtime);
-    runtime.start();
-    return runtime;
-  }).catch(async error => { await store.close(); throw error; }).finally(() => opening.delete(id));
-  opening.set(id, load);
-  return load;
+async function provisionWorld(id: string) {
+  if (localWorlds) await localWorlds.startWorld(id);
+  else router?.placeWorlds();
 }
 
 function allowRequests(limit: number, windowMs: number) {
@@ -89,7 +77,10 @@ function credentials(request: Request): { username: string; password: string } |
   if (/^[a-z0-9][a-z0-9_-]{2,23}$/.test(handle)) return { username: handle, password };
 }
 
-app.get('/health', (_request, response) => { response.json({ ok: true, worldReady: worlds.has(legacyId) }); });
+app.get('/health', (_request, response) => {
+  response.json({ ok: true, worldReady: router ? router.worldReady(legacyId) : localWorlds?.worldIds().includes(legacyId),
+    ...(router && { workers: router.readyWorkers() }) });
+});
 app.get('/api/session', async (request, response) => { response.json({ owner: await currentOwner(accounts, request) ?? null }); });
 app.post('/api/accounts', async (request, response) => {
   if (!allowRegistration(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
@@ -99,7 +90,7 @@ app.post('/api/accounts', async (request, response) => {
   if (!account) { response.sendStatus(409); return; }
   const owner = { username: account.username, worldId: account.worldId };
   directory.set(owner.worldId, owner);
-  await openWorld(owner.worldId);
+  await provisionWorld(owner.worldId);
   await signIn(accounts, request, response, owner.username, secureCookies);
   response.status(201).json({ owner });
 });
@@ -110,7 +101,7 @@ app.post('/api/session', async (request, response) => {
   const account = await accounts.findAccount(input.username);
   if (!await passwordMatches(input.password, account?.passwordHash) || !account) { response.sendStatus(401); return; }
   const owner = { username: account.username, worldId: account.worldId };
-  await openWorld(owner.worldId);
+  await provisionWorld(owner.worldId);
   await signIn(accounts, request, response, owner.username, secureCookies);
   response.json({ owner });
 });
@@ -119,28 +110,30 @@ app.delete('/api/session', async (request, response) => {
   response.sendStatus(204);
 });
 
-app.get('/api/atlas', (_request, response) => {
+app.get('/api/atlas', async (_request, response) => {
+  const summaries = await router?.summaries();
   const atlas: AtlasWorld[] = [...directory].map(([id, owner]) => ({
-    id, name: owner ? owner.username + "’s colony" : 'Alder Basin', owner: owner?.username, ...worlds.get(id)?.summary(),
+    id, name: owner ? owner.username + "’s colony" : 'Alder Basin', owner: owner?.username,
+    ...(summaries?.get(id) ?? localWorlds?.summary(id)),
   }));
   response.json(atlas);
 });
 
-async function worldFor(request: Request, response: Response): Promise<WorldRuntime | undefined> {
+async function worldFor(request: Request, response: Response): Promise<string | undefined> {
   const id = String(request.params.worldId ?? legacyId);
   if (!directory.has(id)) { response.sendStatus(404); return; }
-  try { return await openWorld(id); }
-  catch { response.sendStatus(503); }
+  if (localWorlds) await localWorlds.startWorld(id);
+  return id;
 }
 app.get(['/api/world', '/api/worlds/:worldId'], async (request, response) => {
-  const runtime = await worldFor(request, response);
-  if (runtime) response.json(runtime.view());
+  const id = await worldFor(request, response);
+  if (id) response.json(await worlds.view(id));
 });
 app.get(['/api/bots/:id/history', '/api/worlds/:worldId/bots/:id/history'], async (request, response) => {
   const before = request.query.before === undefined ? Infinity : Number(request.query.before);
   if (!(before > 0)) { response.sendStatus(400); return; }
-  const runtime = await worldFor(request, response);
-  if (runtime) response.json(runtime.history(String(request.params.id), before));
+  const id = await worldFor(request, response);
+  if (id) response.json(await worlds.history(id, String(request.params.id), before));
 });
 app.post(['/api/bots/:id/skill', '/api/worlds/:worldId/bots/:id/skill'], async (request, response) => {
   const owner = await currentOwner(accounts, request);
@@ -151,10 +144,10 @@ app.post(['/api/bots/:id/skill', '/api/worlds/:worldId/bots/:id/skill'], async (
       (additionalSkills !== undefined && (!Array.isArray(additionalSkills) || !additionalSkills.every(isSpecialistSkill)))) {
     response.sendStatus(400); return;
   }
-  const runtime = await worldFor(request, response);
-  if (!runtime) return;
+  const id = await worldFor(request, response);
+  if (!id) return;
   try {
-    if (!await runtime.changeSkill(requestId, String(request.params.id), skill, additionalSkills)) { response.sendStatus(409); return; }
+    if (!await worlds.changeSkill(id, { requestId, botId: String(request.params.id), skill, additionalSkills })) { response.sendStatus(409); return; }
     response.json({ ok: true });
   } catch { response.sendStatus(503); }
 });
@@ -169,10 +162,8 @@ async function shutdown(code = 0) {
   stopping = true;
   live.close();
   server.close();
-  await Promise.allSettled(opening.values());
-  const outcomes = await Promise.allSettled([...worlds.values()].map(runtime => runtime.stop()));
-  const storesClosed = await Promise.allSettled([stores.close(), accounts.close()]);
-  for (const result of [...outcomes, ...storesClosed]) {
+  const outcomes = await Promise.allSettled([localWorlds?.close(), router?.close(), accounts.close()]);
+  for (const result of outcomes) {
     if (result.status === 'rejected') { console.error('Unable to close Ecotone cleanly:', result.reason); code = 1; }
   }
   process.exit(code);
@@ -183,9 +174,13 @@ process.once('SIGTERM', () => { void shutdown(); });
 async function boot() {
   await accounts.open();
   for (const owner of await accounts.listWorlds()) directory.set(owner.worldId, owner);
-  await openWorld(legacyId);
-  for (const id of directory.keys()) {
-    if (id !== legacyId) await openWorld(id).catch(error => console.error('Unable to restore world', id, error));
+  await router?.open();
+  if (localWorlds) {
+    await localWorlds.open();
+    await localWorlds.startWorld(legacyId);
+    for (const id of directory.keys()) {
+      if (id !== legacyId) await localWorlds.startWorld(id).catch(error => console.error('Unable to restore world', id, error));
+    }
   }
   if (!stopping) server.listen(port, host, () => console.log('Ecotone listening at http://' + host + ':' + port));
 }

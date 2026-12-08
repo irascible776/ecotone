@@ -23,7 +23,7 @@ Run `npm test` for the simulation and restart checks, and `npm run test:integrat
 3. [server/api/live_world.ts](server/api/live_world.ts) batches world changes for connected viewers.
 4. [web/src/map/world_map.tsx](web/src/map/world_map.tsx) animates movement. [web/src/bot_inspector/bot_inspector.tsx](web/src/bot_inspector/bot_inspector.tsx) shows the matching result and history.
 
-Phase 1 adds learned decisions for scouting, gathering versus farming, shelter timing, pairing, and sharing. Follow a scout's thought bubble, watch it tell another bot about berries, then open the scout's learning panel after that tip is used. The same simulation runs when the browser disconnects. Public live spectating and owner-only editing are implemented. Distributed capacity testing is a later milestone.
+Phase 1 adds learned decisions for scouting, gathering versus farming, shelter timing, pairing, and sharing. Follow a scout's thought bubble, watch it tell another bot about berries, then open the scout's learning panel after that tip is used. The same simulation runs when the browser disconnects. Public live spectating and owner-only editing are implemented. The gateway can run separately from the simulation workers. Hosted capacity testing is a later milestone.
 
 A birth records both parents, the child's sex, and its inherited skills. The inspector shows the birth in all three bots' histories. Curiosity and friendliness partly come from the parents. Bots can learn specialist skills through practice and finish skilled work faster as they gain experience. Meals take place at different times each day. Bots pursue personal goals for exploration, companionship, or craft. Housing starts with four town hall beds and gains three per shelter. The population cap of 18 is a tunable prototype setting. The town hall pantry belongs to its residents. Each occupied shelter has separate supplies and a pair of garden plots. Wild resources are open to all; bots can yield or insist when a resource runs short.
 
@@ -31,8 +31,30 @@ Households have separate wallets and can sell excess food or buy it from the tow
 
 ## Storage and deployment
 
-The local file store is for **one local process**. Set `DATABASE_URL` to use the PostgreSQL store, which creates its own world and history tables and uses a database lease to protect ownership. PostgreSQL and Render still need a deployment smoke test. No running service or credentials are required to build and test locally.
+The local file store is for **one local process**. Set `DATABASE_URL` to use the PostgreSQL store, which creates its own world and history tables and uses a database lease to protect ownership. For separate gateway and worker services, follow the setup below. The standalone build and tests run without a hosted database.
 
 Only a signed-in owner may submit skill edits. The world ID scopes saves, history, actions, and live subscriptions. A checkpoint saves the world and history together. A confirmed skill edit is saved before the server returns success.
 
 On a trusted loopback-only setup, use `ADOPT_LOCAL_WORLD=1 npm start` before creating the first account to attach the original save to that account. Otherwise the original colony is a public demo and new accounts start fresh. On a hosted HTTPS instance outside Render, set `SECURE_COOKIES=1`. Use PostgreSQL for hosted persistence.
+
+## Deploy the gateway and workers on Render
+
+Create one **Web Service** for the gateway. To run a worker in another workspace, create a separate service from the same repository and revision. Workers connect out over `wss://`, so they can run in another Render account without access to the gateway’s private network. A paid **Background Worker** can also run the worker start command.
+
+| Setting | Gateway Web Service | Worker Web Service |
+| --- | --- | --- |
+| Root directory | Repository root | Repository root |
+| Build command | `npm ci --include=dev && npm run build` | `npm ci --include=dev && npm run build` |
+| Start command | `npm run start:gateway` | `npm run start:worker` |
+| Health check path | `/health` | `/health` |
+| `DATABASE_URL` | Shared PostgreSQL URL | Same PostgreSQL URL |
+| `WORKER_SECRET` | Random shared secret | Same secret |
+| `GATEWAY_URL` | | Gateway’s public HTTPS URL |
+
+Use a database connection string from Supabase’s **Connect** dialog, with TLS enabled. For IPv4 use the **Session pooler** connection string. Use the same database role that owns the tables on every process. Generate `WORKER_SECRET` once with `openssl rand -hex 32`. Set both secrets in the Render environment settings.
+
+Deploy the gateway first, then the worker. The gateway’s `/health` should report a connected worker and `worldReady: true` when the demo world is ready. Visit the gateway URL, create a user world, and open its live view in a second tab. Then add a second worker and check that the gateway reports two workers and both worlds still open. The worker’s public HTTP listener serves only health checks.
+
+Run one gateway replica. Each worker has a distinct connection to the gateway, including when Render launches several replicas of one worker service. Workers acquire world leases in PostgreSQL. Adding a worker automatically places new worlds and redistributes existing worlds by count. Viewers reconnect and receive a fresh snapshot after a move. A crashed worker’s worlds can resume from their last durable checkpoint after its 45-second lease expires. The simulation clock resumes from that checkpoint.
+
+Render Free is suitable for a deployment smoke test and can idle. Each free service has one instance. For platform autoscaling, run the worker service on eligible paid compute with a Pro workspace or higher and configure CPU or memory targets in Render. [Render scaling](https://render.com/docs/scaling) · [Render Free](https://render.com/docs/free) · [Supabase connection options](https://supabase.com/docs/guides/database/connecting-to-postgres)

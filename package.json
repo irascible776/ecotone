@@ -8,7 +8,10 @@
     "build": "tsc --noEmit && tsc -p tsconfig.server.json && vite build web --outDir ../dist/web --emptyOutDir",
     "start": "node dist/server/main.js",
     "test": "tsc -p tsconfig.server.json && node --test dist/tests/*.test.js",
-    "test:integration": "tsc -p tsconfig.server.json && node --test dist/tests/phase_two.integration.js"
+    "test:integration": "tsc -p tsconfig.server.json && node --test dist/tests/phase_two.integration.js",
+    "start:gateway": "node dist/server/main.js --gateway",
+    "start:worker": "node dist/server/worker.js",
+    "test:cluster": "tsc -p tsconfig.server.json && node --test dist/tests/cluster.integration.js"
   },
   "dependencies": {
     "express": "^5.1.0",

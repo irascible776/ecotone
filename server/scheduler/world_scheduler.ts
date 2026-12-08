@@ -3,7 +3,7 @@ import { WorkerScheduler } from "./worker_scheduler.js";
 import { advanceWorld, assignSkill, matchesSkillAssignment } from "../../game/actions.js";
 import { publicWorld, type World } from "../../game/world.js";
 import { type Skill, type SpecialistSkill } from "../../shared/protocol.js";
-import { WorldOwnershipUnavailable, type WorldStore } from "../database/world_store.js";
+import type { WorldStore } from "../database/world_store.js";
 
 export class WorldRuntime {
   private queue = Promise.resolve();
@@ -13,7 +13,7 @@ export class WorldRuntime {
   private readonly clockOrigin: number;
   private readonly checkpointMs = 10_000;
 
-  constructor(private world: World, private readonly store: WorldStore, private readonly onWorldChange: () => void, private readonly scheduler = new WorkerScheduler()) {
+  constructor(private world: World, private readonly store: WorldStore, private readonly onWorldChange: () => void, private readonly scheduler = new WorkerScheduler(), private readonly onWorldUnavailable = () => {}) {
     this.clockOrigin=Date.now()-world.time;
     this.nextCheckpoint=Date.now()+this.checkpointMs;
   }
@@ -52,7 +52,15 @@ export class WorldRuntime {
 
   private handleSaveFailure(error: unknown): void {
     console.error("World could not be saved:",error);
-    if (error instanceof WorldOwnershipUnavailable) {this.safeToSave=false;this.closed=true;}
+    this.markUnavailable();
+  }
+
+  private markUnavailable() {
+    this.safeToSave = false;
+    if (this.closed) return;
+    this.closed = true;
+    this.scheduler.cancel(this.world.id);
+    this.onWorldUnavailable();
   }
 
   changeSkill(requestId: string, botId: string, skill: Skill, additionalSkills?: SpecialistSkill[]): Promise<boolean> {
@@ -65,10 +73,8 @@ export class WorldRuntime {
       if (!assignSkill(next,requestId,botId,skill,additionalSkills)) return false;
       try { await this.store.save(next); }
       catch (error) {
+        // An interrupted commit can have succeeded. Reload from storage before running again.
         this.handleSaveFailure(error);
-        // An interrupted commit can have succeeded. Shut down and reload from storage on restart.
-        this.safeToSave=false;
-        this.closed=true;
         throw error;
       }
       this.world=next;
@@ -82,6 +88,11 @@ export class WorldRuntime {
     this.closed=true;
     this.scheduler.cancel(this.world.id);
     await this.queue;
-    try { if (this.safeToSave) await this.store.save(this.world); } finally { await this.store.close(); }
+    try {
+      if (this.safeToSave) {
+        this.runDueEvents();
+        await this.store.save(this.world);
+      }
+    } finally { await this.store.close(); }
   }
 }

@@ -1,4 +1,5 @@
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
+import { createDatabasePool } from './postgres.js';
 import type { WorldOwner } from '../../shared/protocol.js';
 import { readJsonFile, saveJsonFile } from './json_file.js';
 
@@ -64,9 +65,10 @@ export class FileAccounts implements Accounts {
 
 export class PostgreSqlAccounts implements Accounts {
   private readonly pool: Pool;
-  constructor(connectionString: string) { this.pool = new Pool({ connectionString, max: 3 }); }
+  constructor(connectionString: string) { this.pool = createDatabasePool(connectionString, 3); }
   async open() {
     await this.pool.query(`
+      SELECT pg_advisory_xact_lock(60978202);
       CREATE TABLE IF NOT EXISTS ecotone_accounts (
         username text PRIMARY KEY, world_id text NOT NULL UNIQUE, password_hash text NOT NULL
       );
@@ -74,6 +76,8 @@ export class PostgreSqlAccounts implements Accounts {
         token_hash text PRIMARY KEY, username text NOT NULL REFERENCES ecotone_accounts(username), expires_at bigint NOT NULL
       );
       CREATE INDEX IF NOT EXISTS ecotone_sessions_expiration ON ecotone_sessions(expires_at);
+      ALTER TABLE ecotone_accounts ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ecotone_sessions ENABLE ROW LEVEL SECURITY;
     `);
   }
   async listWorlds(): Promise<WorldOwner[]> {
