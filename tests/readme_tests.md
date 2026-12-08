@@ -11,3 +11,5 @@ Headless tests for autonomous work, restart recovery, compost credit, and retryi
 `household_resilience.test.ts` checks specialization, supply shocks, workshop recovery, and paired invention-enabled/control simulations.
 
 Run `ECOTONE_CLUSTER_TEST_DATABASE_URL='<disposable PostgreSQL URL>' npm run test:cluster` for the gateway and worker integration test. It starts separate Node processes, checks authorization and live viewing, adds a worker, and verifies recovery after shutdown and after a killed worker's lease expires. Use a fresh test database.
+
+`atlas_cache.test.ts` checks shared refreshes, expiry, registration invalidation, and retrying a failed refresh.

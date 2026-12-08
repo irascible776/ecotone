@@ -116,6 +116,19 @@ test('gateway and workers rebalance leased worlds and recover safely', { timeout
     reconnect.on('message', data => reconnectMessages.push(JSON.parse(data.toString()) as WorldMessage));
     assert.equal((await waitFor(() => reconnectMessages[0])).type, 'snapshot');
 
+    const ownersBeforeScaleUp = await pool.query<{ id: string; owner_id: string; owner_version: string }>(
+      'SELECT id,owner_id,owner_version FROM ecotone_worlds WHERE id=ANY($1)', [allIds]);
+    const spectators = allIds.map(id => {
+      const viewer = socket(`ws://127.0.0.1:${gatewayPort}/live?world=${id}`);
+      sockets.push(viewer);
+      const spectator: { id: string; firstMessage?: WorldMessage; closeCode?: number } = { id };
+      viewer.once('message', data => { spectator.firstMessage = JSON.parse(data.toString()) as WorldMessage; });
+      viewer.once('close', code => { spectator.closeCode = code; });
+      return spectator;
+    });
+    const viewsBeforeScaleUp = await Promise.all(spectators.map(viewer => waitFor(() => viewer.firstMessage)));
+    assert.ok(viewsBeforeScaleUp.every(message => message.type === 'snapshot'));
+
     workers.push(worker(2));
     await waitFor(async () => (await http(gatewayUrl, '/health').then(r => r.json()) as { workers: number }).workers === 3 ? true : undefined);
     await waitFor(async () => {
@@ -124,6 +137,26 @@ test('gateway and workers rebalance leased worlds and recover safely', { timeout
     }, 30000);
     const stableOwners = await pool.query<{ id: string; owner_id: string; owner_version: string }>(`SELECT id,owner_id,owner_version FROM ecotone_worlds WHERE id=ANY($1)`, [allIds]);
     assert.equal(new Set(stableOwners.rows.map(row => row.owner_id)).size, 3);
+    const moved = stableOwners.rows.find(current => {
+      const before = ownersBeforeScaleUp.rows.find(previous => previous.id === current.id)!;
+      return before.owner_id !== current.owner_id && BigInt(current.owner_version) > BigInt(before.owner_version);
+    });
+    assert.ok(moved, 'a world should move to another worker under a new lease');
+    const movedIndex = spectators.findIndex(viewer => viewer.id === moved.id);
+    const closeCode = await waitFor(() => spectators[movedIndex].closeCode);
+    assert.equal(closeCode, 1012, 'handoff should close the old stream');
+
+    await waitFor(async () => (await http(gatewayUrl, `/api/worlds/${moved.id}`)).ok ? true : undefined);
+    const movedViewer = socket(`ws://127.0.0.1:${gatewayPort}/live?world=${moved.id}`);
+    sockets.push(movedViewer);
+    let firstMovedMessage: WorldMessage | undefined;
+    movedViewer.once('message', data => { firstMovedMessage = JSON.parse(data.toString()) as WorldMessage; });
+    const movedSnapshot = await waitFor(() => firstMovedMessage);
+    assert.equal(movedSnapshot.type, 'snapshot');
+    if (movedSnapshot.type === 'snapshot') {
+      assert.equal(movedSnapshot.world.id, moved.id);
+      assert.ok(movedSnapshot.world.revision >= viewsBeforeScaleUp[movedIndex].world.revision);
+    }
 
     const termTarget = workers[2];
     await stop(termTarget, 'SIGTERM');

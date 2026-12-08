@@ -37,6 +37,8 @@ Only a signed-in owner may submit skill edits. The world ID scopes saves, histor
 
 On a trusted loopback-only setup, use `ADOPT_LOCAL_WORLD=1 npm start` before creating the first account to attach the original save to that account. Otherwise the original colony is a public demo and new accounts start fresh. On a hosted HTTPS instance outside Render, set `SECURE_COOKIES=1`. Use PostgreSQL for hosted persistence.
 
+The gateway caches the public atlas for five seconds and shares one refresh among concurrent viewers. Registering a world clears the cache so the next request includes it. Population and day come from durable checkpoints. Live WebSocket views follow the worker that owns the world.
+
 ## Deploy the gateway and workers on Render
 
 Create one **Web Service** for the gateway. To run a worker in another workspace, create a separate service from the same repository and revision. Workers connect out over `wss://`, so they can run in another Render account without access to the gateway’s private network. A paid **Background Worker** can also run the worker start command.

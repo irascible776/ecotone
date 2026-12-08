@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { createLiveWorld } from './api/live_world.js';
+import { AtlasCache } from './api/atlas_cache.js';
 import { currentOwner, hashPassword, passwordMatches, signIn, signOut } from './api/account_session.js';
 import { FileAccounts, PostgreSqlAccounts } from './database/accounts.js';
 import { WorkerWorlds, type WorldAccess } from './workers/worlds.js';
@@ -28,6 +29,7 @@ const directory = new Map<string, WorldOwner | undefined>([[legacyId, undefined]
 const router = gatewayMode ? new WorldRouter(server, connectionString!, readWorkerSecret(), () => directory.keys()) : undefined;
 const localWorlds = gatewayMode ? undefined : new WorkerWorlds(connectionString);
 const worlds: WorldAccess = router ?? localWorlds!;
+const atlasCache = router ? new AtlasCache(loadAtlas) : undefined;
 const live = createLiveWorld(server, (id, viewer) => directory.has(id) ? worlds.subscribe(id, viewer) : undefined);
 server.on('upgrade', (request, socket) => {
   if (request.url?.split('?')[0] !== '/live' && (!router || request.url !== workerPath)) socket.destroy();
@@ -90,6 +92,7 @@ app.post('/api/accounts', async (request, response) => {
   if (!account) { response.sendStatus(409); return; }
   const owner = { username: account.username, worldId: account.worldId };
   directory.set(owner.worldId, owner);
+  atlasCache?.invalidate();
   await provisionWorld(owner.worldId);
   await signIn(accounts, request, response, owner.username, secureCookies);
   response.status(201).json({ owner });
@@ -110,13 +113,16 @@ app.delete('/api/session', async (request, response) => {
   response.sendStatus(204);
 });
 
-app.get('/api/atlas', async (_request, response) => {
+async function loadAtlas(): Promise<AtlasWorld[]> {
   const summaries = await router?.summaries();
-  const atlas: AtlasWorld[] = [...directory].map(([id, owner]) => ({
+  return [...directory].map(([id, owner]) => ({
     id, name: owner ? owner.username + "’s colony" : 'Alder Basin', owner: owner?.username,
     ...(summaries?.get(id) ?? localWorlds?.summary(id)),
   }));
-  response.json(atlas);
+}
+
+app.get('/api/atlas', async (_request, response) => {
+  response.json(await (atlasCache ? atlasCache.read() : loadAtlas()));
 });
 
 async function worldFor(request: Request, response: Response): Promise<string | undefined> {
