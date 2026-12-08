@@ -53,6 +53,8 @@ Create one **Web Service** for the gateway. To run a worker in another workspace
 | `WORKER_SECRET` | Random shared secret | Same secret |
 | `GATEWAY_URL` | | Gateway’s public HTTPS URL |
 
+Copy [the gateway template](.env.gateway.example) to `.env.gateway.local` and [the worker template](.env.worker.example) to `.env.worker.local`. Fill in the copies and use **Environment → Add variable → Import from .env** in each Render service. Both workers use the same completed worker file. Git ignores the completed local copies.
+
 Use a database connection string from Supabase’s **Connect** dialog, with TLS enabled. For IPv4 use the **Session pooler** connection string. Use the same database role that owns the tables on every process. Generate `WORKER_SECRET` once with `openssl rand -hex 32`. Set both secrets in the Render environment settings.
 
 Deploy the gateway first, then the worker. The gateway’s `/health` should report a connected worker and `worldReady: true` when the demo world is ready. Visit the gateway URL, create a user world, and open its live view in a second tab. Then add a second worker and check that the gateway reports two workers and both worlds still open. The worker’s public HTTP listener serves only health checks.
