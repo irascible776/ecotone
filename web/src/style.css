@@ -98,6 +98,10 @@ h4 {font-size:13px;margin:12px 0 4px}
 .atlas {background:var(--paper);border-radius:16px;padding:24px;box-shadow:0 12px 32px light-dark(rgba(34,48,36,0.10),rgba(8,14,8,0.32))}
 .atlas_head {display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap}
 .atlas_subtitle {color:var(--muted);font-size:14px;font-weight:500;margin-top:4px}
+.atlas_search {background:var(--wash);color:var(--ink);border:none;border-radius:10px;padding:9px 14px;font:inherit;font-size:14px;font-weight:500;min-width:220px}
+.atlas_search:focus {outline:2px solid var(--accent);outline-offset:0}
+.atlas_pager {display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:18px}
+.atlas_page_info {color:var(--muted);font-size:13px;font-weight:500;font-variant-numeric:tabular-nums}
 .atlas_grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:18px}
 @media(max-width:960px){.atlas_grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.atlas_grid{grid-template-columns:1fr}}

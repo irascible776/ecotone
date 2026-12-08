@@ -11,7 +11,9 @@
     "test:integration": "tsc -p tsconfig.server.json && node --test dist/tests/phase_two.integration.js",
     "start:gateway": "node dist/server/main.js --gateway",
     "start:worker": "node dist/server/worker.js",
-    "test:cluster": "tsc -p tsconfig.server.json && node --test dist/tests/cluster.integration.js"
+    "test:cluster": "tsc -p tsconfig.server.json && node --test dist/tests/cluster.integration.js",
+    "bench": "tsc -p tsconfig.server.json && node dist/scripts/load_benchmark.js",
+    "bench:prod": "tsc -p tsconfig.server.json && node dist/scripts/prod_bench.js"
   },
   "dependencies": {
     "express": "^5.1.0",

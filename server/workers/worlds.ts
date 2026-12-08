@@ -32,6 +32,25 @@ export class WorkerWorlds implements WorldAccess {
   seedWorld(world: World) { return this.stores.seedWorld(world); }
   worldIds() { return [...this.worlds.keys()]; }
   summary(id: string) { return this.worlds.get(id)?.runtime.summary(); }
+  telemetry() {
+    const bots: Record<string, number> = {};
+    let saves = 0;
+    let leaseRenewals = 0;
+    let totalSaveMs = 0;
+    for (const [id, entry] of this.worlds) {
+      bots[id] = entry.runtime.summary().population;
+      saves += entry.runtime.metrics.saves;
+      leaseRenewals += entry.runtime.metrics.leaseRenewals;
+      totalSaveMs += entry.runtime.metrics.totalSaveMs;
+    }
+    return {
+      worlds: this.worlds.size,
+      bots,
+      saves,
+      leaseRenewals,
+      avgSaveMs: saves ? Number((totalSaveMs / saves).toFixed(2)) : 0,
+    };
+  }
 
   async startWorld(id: string): Promise<void> {
     if (this.stopping) throw new Error('Worker is stopping.');

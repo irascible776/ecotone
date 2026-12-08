@@ -113,3 +113,4 @@ export type WorldMessage = { type: "snapshot"; world: WorldView } | { type: "upd
 export type WorldOwner = { username: string; worldId: string; worldName?: string };
 export type SessionOwner = { username: string; worldId: string | null; worldName?: string };
 export type AtlasWorld = { id: string; name: string; owner?: string; population?: number; day?: number };
+export type AtlasPage = { worlds: AtlasWorld[]; page: number; limit: number; total: number; totalPages: number };

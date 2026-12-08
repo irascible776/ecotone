@@ -61,8 +61,17 @@ export class WorldRouter implements WorldAccess {
 
   readyWorkers() { return this.availableWorkers().length; }
   worldReady(id: string) { return Boolean(this.workerFor(id)); }
-  summaries() { return this.stores.summaries(); }
+  summaries(limit?: number, offset = 0, search?: string) { return this.stores.summaries(limit, offset, search); }
+  summariesFor(ids: string[]) { return this.stores.summariesFor(ids); }
   seedWorld(world: World) { return this.stores.seedWorld(world); }
+  telemetry() {
+    return this.availableWorkers().map(worker => ({
+      id: worker.id,
+      worlds: worker.worlds?.size ?? 0,
+      score: Number(this.workerScore(worker).toFixed(2)),
+      ...(worker.load ?? {}),
+    }));
+  }
 
   private availableWorkers() {
     return [...this.workers.values()].filter(worker => worker.worlds && !worker.draining);
@@ -92,15 +101,30 @@ export class WorldRouter implements WorldAccess {
     if (this.stopping || this.workerFor(worldId) || !this.readyWorkers()) return;
     const leases = await this.stores.activeLeases();
     if (leases.has(worldId)) return;
-    const destination = this.workersByWorldCount()[0];
+    const destination = this.workersByLoad()[0];
     if (!destination) return;
+    destination.pendingStarts.add(worldId);
     await destination.request({ type: 'start', worldId }).catch(error => {
       console.error('Unable to start world:', worldId, error.message);
-    });
+    }).finally(() => { destination.pendingStarts.delete(worldId); });
   }
 
-  private workersByWorldCount() {
-    return this.availableWorkers().sort((left, right) => left.worlds!.size - right.worlds!.size);
+  private worldCost(worldId: string, worker: WorkerConnection): number {
+    const bots = worker.load?.bots[worldId] ?? 4;
+    const viewers = this.streams.get(worldId)?.viewers.size ?? 0;
+    return 1 + bots * 0.25 + viewers * 1.5;
+  }
+
+  private workerScore(worker: WorkerConnection): number {
+    let score = worker.pendingStarts.size * 2;
+    for (const id of worker.worlds ?? []) score += this.worldCost(id, worker);
+    const lag = worker.load?.lagP99Ms ?? 0;
+    if (lag > 40) score += (lag - 40) * 0.1;
+    return score;
+  }
+
+  private workersByLoad() {
+    return this.availableWorkers().sort((left, right) => this.workerScore(left) - this.workerScore(right));
   }
 
   private async assignWorlds() {
@@ -109,29 +133,53 @@ export class WorldRouter implements WorldAccess {
     for (const worldId of this.worldIds()) {
       if (this.stopping || started >= 8) return;
       if (leases.has(worldId) || this.workerFor(worldId)) continue;
-      const destination = this.workersByWorldCount()[0];
+      const destination = this.workersByLoad()[0];
       if (!destination) return;
+      destination.pendingStarts.add(worldId);
       await destination.request({ type: 'start', worldId }).catch(error => {
         console.error('Unable to start world:', worldId, error.message);
-      });
+      }).finally(() => { destination.pendingStarts.delete(worldId); });
       started++;
     }
 
-    const workers = this.workersByWorldCount();
+    const workers = this.workersByLoad();
     const destination = workers[0];
     const source = workers.at(-1);
-    if (this.stopping || !source || !destination || source.worlds!.size - destination.worlds!.size < 2) return;
-    const worldId = [...source.worlds!].find(id => leases.get(id) === source.id);
-    if (!worldId) return;
+    if (this.stopping || !source || !destination || source === destination || source.worlds!.size <= 1) return;
+    const sourceScore = this.workerScore(source);
+    const destScore = this.workerScore(destination);
+    const countGap = source.worlds!.size - destination.worlds!.size;
+    const scoreGap = sourceScore - destScore;
+    if (countGap < 2 && scoreGap < 4) return;
+
+    const leased = [...source.worlds!].filter(id => leases.get(id) === source.id);
+    if (!leased.length) return;
+    leased.sort((first, second) => {
+      const firstWatched = (this.streams.get(first)?.viewers.size ?? 0) > 0 ? 1 : 0;
+      const secondWatched = (this.streams.get(second)?.viewers.size ?? 0) > 0 ? 1 : 0;
+      if (firstWatched !== secondWatched) return firstWatched - secondWatched;
+      const firstAfter = Math.abs((sourceScore - this.worldCost(first, source)) - (destScore + this.worldCost(first, source)));
+      const secondAfter = Math.abs((sourceScore - this.worldCost(second, source)) - (destScore + this.worldCost(second, source)));
+      return firstAfter - secondAfter;
+    });
+    const worldId = leased[0];
+    const moveCost = this.worldCost(worldId, source);
+    if (countGap < 2 && Math.abs((sourceScore - moveCost) - (destScore + moveCost)) >= scoreGap) return;
     await source.request({ type: 'stop', worldId });
-    if (!this.stopping && !destination.draining) await destination.request({ type: 'start', worldId });
+    if (!this.stopping && !destination.draining) {
+      destination.pendingStarts.add(worldId);
+      await destination.request({ type: 'start', worldId }).finally(() => { destination.pendingStarts.delete(worldId); });
+    }
   }
 
   private receive(worker: WorkerConnection, message: WorkerMessage) {
     switch (message.type) {
       case 'result': worker.receive(message); break;
+      case 'telemetry': worker.load = message.load; break;
       case 'ready': {
         worker.worlds = new Set(message.worlds);
+        if (message.load) worker.load = message.load;
+        for (const id of worker.worlds) worker.pendingStarts.delete(id);
         for (const [id, stream] of this.streams) {
           if (stream.worker === worker && !worker.worlds.has(id)) this.closeStream(id, stream);
         }

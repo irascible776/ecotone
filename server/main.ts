@@ -1,16 +1,18 @@
 import express, { type Request, type Response } from 'express';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { dirname, join, resolve } from 'node:path';
 import { createLiveWorld } from './api/live_world.js';
 import { AtlasCache } from './api/atlas_cache.js';
+import { allowRequests, rateLimitKey } from './api/rate_limit.js';
 import { currentOwner, hashPassword, passwordMatches, signIn, signOut } from './api/account_session.js';
 import { FileAccounts, PostgreSqlAccounts } from './database/accounts.js';
 import { WorkerWorlds, type WorldAccess } from './workers/worlds.js';
 import { WorldRouter } from './workers/world_router.js';
 import { readWorkerSecret, workerPath } from './workers/worker_messages.js';
 import { createWorld } from '../game/world.js';
-import { isSpecialistSkill, skills, startingRoles, startingSpecialistSkills, type AtlasWorld, type EcosystemSetup, type SessionOwner, type Skill, type StarterBotInput, type StartingRole, type StartingSpecialistSkill, type WorldOwner } from '../shared/protocol.js';
+import { isSpecialistSkill, skills, startingRoles, startingSpecialistSkills, type AtlasPage, type AtlasWorld, type EcosystemSetup, type SessionOwner, type Skill, type StarterBotInput, type StartingRole, type StartingSpecialistSkill, type WorldOwner } from '../shared/protocol.js';
 
 const legacyId = 'alder-basin';
 const app = express();
@@ -27,45 +29,68 @@ const accounts = connectionString ? new PostgreSqlAccounts(connectionString) :
   new FileAccounts(resolve(process.env.ACCOUNT_FILE ?? join(homeFolder, 'accounts.json')),
     localOnly && process.env.ADOPT_LOCAL_WORLD === '1');
 const directory = new Map<string, WorldOwner | undefined>([[legacyId, undefined]]);
+const unknownWorlds = new Map<string, number>();
 const router = gatewayMode ? new WorldRouter(server, connectionString!, readWorkerSecret(), () => directory.keys()) : undefined;
 const localWorlds = gatewayMode ? undefined : new WorkerWorlds(connectionString);
 const worlds: WorldAccess = router ?? localWorlds!;
 const atlasCache = router ? new AtlasCache(loadAtlas) : undefined;
-const live = createLiveWorld(server, (id, viewer) => directory.has(id) ? worlds.subscribe(id, viewer) : undefined);
+const pagedAtlasCaches = new Map<string, AtlasCache<AtlasPage>>();
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+
+const allowApi = allowRequests(100, 10_000);
+const allowSignIn = allowRequests(10, 60_000);
+const allowSignInByUser = allowRequests(10, 60_000);
+const allowRegistration = allowRequests(5, 60_000);
+const allowWorldCreation = allowRequests(10, 60_000);
+const allowLiveUpgrade = allowRequests(30, 10_000);
+
+function noteKnownWorld(id: string, owner?: WorldOwner) {
+  unknownWorlds.delete(id);
+  directory.set(id, owner);
+}
+async function ensureKnownWorld(id: string): Promise<boolean> {
+  if (directory.has(id)) return true;
+  const now = Date.now();
+  const negativeUntil = unknownWorlds.get(id);
+  if (negativeUntil && negativeUntil > now) return false;
+  unknownWorlds.delete(id);
+  const owner = await accounts.findWorldOwner(id);
+  if (owner) {
+    directory.set(id, owner);
+    return true;
+  }
+  if (unknownWorlds.size >= 2048) {
+    const first = unknownWorlds.keys().next().value;
+    if (first !== undefined) unknownWorlds.delete(first);
+  }
+  unknownWorlds.set(id, now + 10_000);
+  return false;
+}
+async function provisionWorld(id: string) {
+  if (localWorlds) await localWorlds.startWorld(id);
+  else if (router && !router.worldReady(id)) await router.ensureWorld(id);
+}
+
+const live = createLiveWorld(
+  server,
+  async (id, viewer) => {
+    if (!await ensureKnownWorld(id)) return;
+    await provisionWorld(id);
+    return worlds.subscribe(id, viewer);
+  },
+  ip => allowLiveUpgrade(rateLimitKey(ip)),
+);
 server.on('upgrade', (request, socket) => {
   if (request.url?.split('?')[0] !== '/live' && (!router || request.url !== workerPath)) socket.destroy();
 });
 let stopping = false;
 
-async function provisionWorld(id: string) {
-  if (localWorlds) await localWorlds.startWorld(id);
-  else await router?.ensureWorld(id);
-}
-
-function allowRequests(limit: number, windowMs: number) {
-  const buckets = new Map<string, { until: number; hits: number }>();
-  return (ip: string) => {
-    const now = Date.now();
-    let bucket = buckets.get(ip);
-    if (!bucket || bucket.until <= now) {
-      if (buckets.size >= 2048) for (const [key, entry] of buckets) if (entry.until <= now) buckets.delete(key);
-      if (buckets.size >= 2048 && !buckets.has(ip)) return false;
-      bucket = { until: now + windowMs, hits: 0 };
-      buckets.set(ip, bucket);
-    }
-    return ++bucket.hits <= limit;
-  };
-}
-const allowApi = allowRequests(100, 10_000);
-const allowSignIn = allowRequests(10, 60_000);
-const allowRegistration = allowRequests(5, 60_000);
-const allowWorldCreation = allowRequests(10, 60_000);
-
 if (process.env.RENDER) app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use('/api', (request, response, next) => {
   response.setHeader('Cache-Control', 'no-store');
-  if (!allowApi(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
+  if (!allowApi(rateLimitKey(request.ip ?? 'unknown'))) { response.sendStatus(429); return; }
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     const origin = request.get('origin');
     if (origin && origin !== request.protocol + '://' + request.get('host')) { response.sendStatus(403); return; }
@@ -113,9 +138,31 @@ app.get('/health', (_request, response) => {
   response.json({ ok: true, worldReady: router ? router.worldReady(legacyId) : localWorlds?.worldIds().includes(legacyId),
     ...(router && { workers: router.readyWorkers() }) });
 });
+app.get('/metrics', (_request, response) => {
+  const memory = process.memoryUsage();
+  const localStats = localWorlds?.telemetry();
+  response.json({
+    mode: gatewayMode ? 'gateway' : 'standalone',
+    uptimeSec: Math.round(process.uptime()),
+    worldsKnown: directory.size,
+    eventLoopLagMs: {
+      p50: Number((loopDelay.percentile(50) / 1e6).toFixed(2)),
+      p99: Number((loopDelay.percentile(99) / 1e6).toFixed(2)),
+      max: Number((loopDelay.max / 1e6).toFixed(2)),
+    },
+    memoryMb: {
+      rss: Math.round(memory.rss / 1048576),
+      heapUsed: Math.round(memory.heapUsed / 1048576),
+    },
+    live: live.metrics(),
+    ...(atlasCache ? { atlasCache: atlasCache.metrics() } : {}),
+    ...(router ? { workers: router.telemetry() } : {}),
+    ...(localStats ? { local: localStats } : {}),
+  });
+});
 app.get('/api/session', async (request, response) => { response.json({ owner: await currentOwner(accounts, request) ?? null }); });
 app.post('/api/accounts', async (request, response) => {
-  if (!allowRegistration(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
+  if (!allowRegistration(rateLimitKey(request.ip ?? 'unknown'))) { response.sendStatus(429); return; }
   const input = credentials(request);
   if (!input) { response.sendStatus(400); return; }
   const deferWorld = request.body?.deferWorld === true;
@@ -130,14 +177,14 @@ app.post('/api/accounts', async (request, response) => {
   const account = await accounts.register({ username: input.username, passwordHash: await hashPassword(input.password), worldId: 'world-' + randomUUID() });
   if (!account || !account.worldId) { response.sendStatus(409); return; }
   const owner: WorldOwner = { username: account.username, worldId: account.worldId };
-  directory.set(owner.worldId, owner);
-  atlasCache?.invalidate();
+  noteKnownWorld(owner.worldId, owner);
+  invalidateAtlasCaches();
   await provisionWorld(owner.worldId);
   await signIn(accounts, request, response, owner.username, secureCookies);
   response.status(201).json({ owner });
 });
 app.post('/api/worlds', async (request, response) => {
-  if (!allowWorldCreation(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
+  if (!allowWorldCreation(rateLimitKey(request.ip ?? 'unknown'))) { response.sendStatus(429); return; }
   const owner = await currentOwner(accounts, request);
   if (!owner) { response.sendStatus(401); return; }
   if (owner.worldId) { response.sendStatus(409); return; }
@@ -147,15 +194,16 @@ app.post('/api/worlds', async (request, response) => {
   if (!assigned) { response.sendStatus(409); return; }
   const world = createWorld(assigned.worldId, setup);
   await (localWorlds ? localWorlds.seedWorld(world) : router!.seedWorld(world));
-  directory.set(assigned.worldId, assigned);
-  atlasCache?.invalidate();
+  noteKnownWorld(assigned.worldId, assigned);
+  invalidateAtlasCaches();
   await provisionWorld(assigned.worldId);
   response.status(201).json({ owner: assigned });
 });
 app.post('/api/session', async (request, response) => {
-  if (!allowSignIn(request.ip ?? 'unknown')) { response.sendStatus(429); return; }
+  if (!allowSignIn(rateLimitKey(request.ip ?? 'unknown'))) { response.sendStatus(429); return; }
   const input = credentials(request);
   if (!input) { response.sendStatus(400); return; }
+  if (!allowSignInByUser(input.username)) { response.sendStatus(429); return; }
   const account = await accounts.findAccount(input.username);
   if (!await passwordMatches(input.password, account?.passwordHash) || !account) { response.sendStatus(401); return; }
   const owner: SessionOwner = account.worldName ?
@@ -170,22 +218,87 @@ app.delete('/api/session', async (request, response) => {
   response.sendStatus(204);
 });
 
+function colonyName(id: string, owner?: WorldOwner) {
+  return owner?.worldName ?? (owner ? owner.username + "’s colony" : 'Alder Basin');
+}
+function toAtlasWorld(id: string, owner?: WorldOwner, summary?: { population: number; day: number }): AtlasWorld {
+  return { id, name: colonyName(id, owner), owner: owner?.username, ...summary };
+}
+async function syncDirectory() {
+  if (!router) return;
+  for (const owner of await accounts.listWorlds()) noteKnownWorld(owner.worldId, owner);
+}
 async function loadAtlas(): Promise<AtlasWorld[]> {
+  await syncDirectory();
   const summaries = await router?.summaries();
-  return [...directory].map(([id, owner]) => ({
-    id, name: owner?.worldName ?? (owner ? owner.username + "’s colony" : 'Alder Basin'), owner: owner?.username,
-    ...(summaries?.get(id) ?? localWorlds?.summary(id)),
-  }));
+  return [...directory].map(([id, owner]) => toAtlasWorld(id, owner, summaries?.get(id) ?? localWorlds?.summary(id)));
+}
+async function loadAtlasPage(page: number, limit: number, search: string): Promise<AtlasPage> {
+  await syncDirectory();
+  const needle = search.toLowerCase();
+  const matched = [...directory].filter(([id, owner]) => {
+    if (!needle) return true;
+    return id.toLowerCase().includes(needle)
+      || (owner?.username.toLowerCase().includes(needle) ?? false)
+      || colonyName(id, owner).toLowerCase().includes(needle);
+  });
+  matched.sort(([idA, ownerA], [idB, ownerB]) => {
+    if (idA === legacyId) return -1;
+    if (idB === legacyId) return 1;
+    return colonyName(idA, ownerA).localeCompare(colonyName(idB, ownerB)) || idA.localeCompare(idB);
+  });
+  const total = matched.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const safePage = Math.min(page, totalPages);
+  const slice = matched.slice((safePage - 1) * limit, safePage * limit);
+  const summaries = router ? await router.summariesFor(slice.map(([id]) => id)) : undefined;
+  const worldsOnPage = slice.map(([id, owner]) => toAtlasWorld(id, owner, summaries?.get(id) ?? localWorlds?.summary(id)));
+  return { worlds: worldsOnPage, page: safePage, limit, total, totalPages };
+}
+function invalidateAtlasCaches() {
+  atlasCache?.invalidate();
+  for (const cache of pagedAtlasCaches.values()) cache.invalidate();
+  pagedAtlasCaches.clear();
+}
+function readAtlasPage(page: number, limit: number, search: string): Promise<AtlasPage> {
+  const key = `${page}:${limit}:${search.toLowerCase()}`;
+  let cache = pagedAtlasCaches.get(key);
+  if (!cache) {
+    if (pagedAtlasCaches.size >= 64) {
+      const first = pagedAtlasCaches.keys().next().value;
+      if (first !== undefined) pagedAtlasCaches.delete(first);
+    }
+    cache = new AtlasCache(() => loadAtlasPage(page, limit, search));
+    pagedAtlasCaches.set(key, cache);
+  } else {
+    pagedAtlasCaches.delete(key);
+    pagedAtlasCaches.set(key, cache);
+  }
+  return cache.read();
 }
 
-app.get('/api/atlas', async (_request, response) => {
-  response.json(await (atlasCache ? atlasCache.read() : loadAtlas()));
+app.get('/api/atlas', async (request, response) => {
+  const { page: rawPage, limit: rawLimit, q: rawSearch } = request.query;
+  if (rawPage === undefined && rawLimit === undefined && rawSearch === undefined) {
+    response.json(await (atlasCache ? atlasCache.read() : loadAtlas()));
+    return;
+  }
+  const page = Math.max(1, Math.floor(Number(rawPage ?? 1)) || 1);
+  const limit = Math.min(48, Math.max(1, Math.floor(Number(rawLimit ?? 12)) || 12));
+  const search = typeof rawSearch === 'string' ? rawSearch.trim().slice(0, 60) : '';
+  response.json(await readAtlasPage(page, limit, search));
+});
+app.get('/api/atlas/:worldId', async (request, response) => {
+  const id = String(request.params.worldId);
+  if (!await ensureKnownWorld(id)) { response.sendStatus(404); return; }
+  const summary = router ? (await router.summariesFor([id])).get(id) : localWorlds?.summary(id);
+  response.json(toAtlasWorld(id, directory.get(id), summary));
 });
 
 async function worldFor(request: Request, response: Response): Promise<string | undefined> {
   const id = String(request.params.worldId ?? legacyId);
-  if (!directory.has(id)) { response.sendStatus(404); return; }
-  if (localWorlds) await localWorlds.startWorld(id);
+  if (!await ensureKnownWorld(id)) { response.sendStatus(404); return; }
+  await provisionWorld(id);
   return id;
 }
 app.get(['/api/world', '/api/worlds/:worldId'], async (request, response) => {
@@ -223,6 +336,7 @@ app.use((error: { status?: number }, _request: Request, response: Response, _nex
 async function shutdown(code = 0) {
   if (stopping) return;
   stopping = true;
+  loopDelay.disable();
   live.close();
   server.close();
   const outcomes = await Promise.allSettled([localWorlds?.close(), router?.close(), accounts.close()]);

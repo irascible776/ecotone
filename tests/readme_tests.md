@@ -15,3 +15,5 @@ Run `ECOTONE_CLUSTER_TEST_DATABASE_URL='<disposable PostgreSQL URL>' npm run tes
 `atlas_cache.test.ts` checks shared refreshes, expiry, registration invalidation, and retrying a failed refresh.
 
 `three_accounts.test.ts` exercises deferred account registration, custom ecosystem creation (2–5 bots), input validation, skill assignment controls, read-only spectating, cross-account isolation, and restart persistence across three accounts.
+
+`engineering_fixes.test.ts` verifies IPv6 `/64` + LRU rate-limiter eviction, structural `tileEqual` diffing, view memoization, bounded RAM history with DB fallback pagination, dirty-gated lease renewals, paginated/filtered `/api/atlas`, and `/metrics`.

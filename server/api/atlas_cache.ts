@@ -2,13 +2,15 @@ import type { AtlasWorld } from '../../shared/protocol.js';
 
 const atlasLifetimeMs = 5000;
 
-export class AtlasCache {
+export class AtlasCache<T = AtlasWorld[]> {
   private generation = 0;
-  private cached?: { worlds: AtlasWorld[]; expiresAt: number };
-  private pending?: { generation: number; result: Promise<AtlasWorld[]> };
+  private cached?: { value: T; expiresAt: number };
+  private pending?: { generation: number; result: Promise<T> };
+  private hits = 0;
+  private misses = 0;
 
   constructor(
-    private readonly loadAtlas: () => Promise<AtlasWorld[]>,
+    private readonly loadAtlas: () => Promise<T>,
     private readonly now = () => performance.now(),
   ) {}
 
@@ -17,13 +19,20 @@ export class AtlasCache {
     this.cached = undefined;
   }
 
-  async read(): Promise<AtlasWorld[]> {
+  metrics() {
+    return { hits: this.hits, misses: this.misses };
+  }
+
+  async read(): Promise<T> {
     while (true) {
-      if (this.cached && this.now() < this.cached.expiresAt) return this.cached.worlds;
+      if (this.cached && this.now() < this.cached.expiresAt) {
+        this.hits++;
+        return this.cached.value;
+      }
       const refresh = this.pending ?? this.refreshAtlas();
       try {
-        const worlds = await refresh.result;
-        if (refresh.generation === this.generation) return worlds;
+        const value = await refresh.result;
+        if (refresh.generation === this.generation) return value;
       } catch (error) {
         if (refresh.generation === this.generation) throw error;
       }
@@ -32,10 +41,11 @@ export class AtlasCache {
   }
 
   private refreshAtlas() {
+    this.misses++;
     const generation = this.generation;
-    const result = Promise.resolve().then(() => this.loadAtlas()).then(worlds => {
-      if (generation === this.generation) this.cached = { worlds, expiresAt: this.now() + atlasLifetimeMs };
-      return worlds;
+    const result = Promise.resolve().then(() => this.loadAtlas()).then(value => {
+      if (generation === this.generation) this.cached = { value, expiresAt: this.now() + atlasLifetimeMs };
+      return value;
     }).finally(() => { this.pending = undefined; });
     const refresh = { generation, result };
     this.pending = refresh;

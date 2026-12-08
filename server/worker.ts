@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { WebSocket } from 'ws';
 import { WorkerWorlds } from './workers/worlds.js';
-import { readWorkerSecret, workerMessageLimit, workerPath, type WorkerCommand, type WorkerMessage, type WorkerRequest } from './workers/worker_messages.js';
+import { readWorkerSecret, workerMessageLimit, workerPath, type WorkerCommand, type WorkerLoad, type WorkerMessage, type WorkerRequest } from './workers/worker_messages.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl || !process.env.GATEWAY_URL) throw new Error('Workers require DATABASE_URL and GATEWAY_URL.');
@@ -19,8 +20,22 @@ let currentConnection: WebSocket | undefined;
 let reconnect: NodeJS.Timeout | undefined;
 let stopping = false;
 let reconnectDelay = 1000;
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+
+function readLoad(resetDelay = false): WorkerLoad {
+  const stats = worlds.telemetry();
+  const p99 = Number.isFinite(loopDelay.percentile(99)) ? Number((loopDelay.percentile(99) / 1e6).toFixed(2)) : 0;
+  if (resetDelay) loopDelay.reset();
+  return {
+    ...stats,
+    lagP99Ms: p99,
+    rssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+  };
+}
+
 const worlds = new WorkerWorlds(databaseUrl, workerId, () => {
-  if (!stopping && currentConnection) send(currentConnection, { type: 'ready', worlds: worlds.worldIds() });
+  if (!stopping && currentConnection) send(currentConnection, { type: 'ready', worlds: worlds.worldIds(), load: readLoad() });
 });
 
 function send(connection: WebSocket, message: WorkerMessage) {
@@ -73,9 +88,12 @@ function connect() {
   connection.on('open', () => {
     reconnectDelay = 1000;
     checkGatewayHeartbeat();
-    send(connection, { type: 'ready', worlds: worlds.worldIds() });
+    send(connection, { type: 'ready', worlds: worlds.worldIds(), load: readLoad() });
   });
-  connection.on('ping', checkGatewayHeartbeat);
+  connection.on('ping', () => {
+    checkGatewayHeartbeat();
+    send(connection, { type: 'telemetry', load: readLoad(true) });
+  });
   connection.on('message', async data => {
     let request: WorkerRequest;
     try { request = JSON.parse(data.toString()) as WorkerRequest; }
@@ -99,6 +117,11 @@ function connect() {
 }
 
 const health = createServer((request, response) => {
+  if (request.method === 'GET' && request.url === '/metrics') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ workerId, worlds: worlds.worldIds().length, ...readLoad() }));
+    return;
+  }
   if (request.method !== 'GET' || request.url !== '/health') { response.writeHead(404).end(); return; }
   const connected = currentConnection?.readyState === WebSocket.OPEN && !stopping;
   response.writeHead(connected ? 200 : 503, { 'Content-Type': 'application/json' });

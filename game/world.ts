@@ -200,44 +200,76 @@ export function publicWorld(world: World, serverTime = Date.now()): WorldView {
     const { id, name, skill, additionalSkills, sex, birth, position, movement, task, food, wood, missedMeals } = bot;
     const lifeStage = bot.adultAt <= world.time ? "adult" : "child";
     const pending = pendingByBot.get(id) ?? [];
-    const compostLearning = botHasSkill(bot, "farmer") || bot.lastCompostLesson || pending.length > 0 ? {
+    const lastLesson = bot.lastCompostLesson && { ...bot.lastCompostLesson, field: { ...bot.lastCompostLesson.field } };
+    const compostLearning = botHasSkill(bot, "farmer") || lastLesson || pending.length > 0 ? {
       healthyScore: compostScoreAtDepletion(bot, 0),
       depletedScore: compostScoreAtDepletion(bot, 1),
       pending,
-      lastLesson: bot.lastCompostLesson,
+      lastLesson,
     } : undefined;
     const behavior = bot.behavior ?? { personality: startingPersonality(id) };
     const trust = Object.entries(behavior.trust ?? {}).flatMap(([friendId, value]) => {
-      const name = namesById.get(friendId);
-      return name === undefined ? [] : [{ name, value }];
+      const friendName = namesById.get(friendId);
+      return friendName === undefined ? [] : [{ name: friendName, value }];
     });
+    const goal = personalGoal(behavior);
     const growth = {
-      personality: behavior.personality, ...feelingsAt(behavior, world.time), trust,
-      lessons: Object.values(behavior.lessons ?? {}),
-      experience: behavior.experience ?? {},
+      personality: { ...behavior.personality }, ...feelingsAt(behavior, world.time), trust,
+      lessons: Object.values(behavior.lessons ?? {}).map(lesson => ({ ...lesson })),
+      experience: { ...behavior.experience },
       home: behavior.home === undefined ? undefined : tilePoint(behavior.home),
       respect: behavior.respect ?? 0, greed: behavior.greed,
-      pride: behavior.pride ?? 0, goal: personalGoal(behavior),
+      pride: behavior.pride ?? 0, goal: goal && { ...goal },
       workSpeed: Object.fromEntries(specialistSkills.map(skill => [skill, workTimeReduction(bot, skill)])),
     };
-    const bubble = behavior.bubble && behavior.bubble.until > world.time ? behavior.bubble : undefined;
-    const workEffect = behavior.workEffect && behavior.workEffect.until > world.time ? behavior.workEffect : undefined;
+    const bubble = behavior.bubble && behavior.bubble.until > world.time ? { ...behavior.bubble } : undefined;
+    const workEffect = behavior.workEffect && behavior.workEffect.until > world.time ?
+      { ...behavior.workEffect, target: { ...behavior.workEffect.target } } : undefined;
     const home = homeId(world, bot);
-    const stock = home === world.hall ? world.stock : world.households?.[home] ?? { food: 0, wood: 0, compost: 0 };
+    const rawStock = home === world.hall ? world.stock : world.households?.[home] ?? { food: 0, wood: 0, compost: 0 };
+    const stock = { ...rawStock };
     const wallet = world.economy?.wallets[home] ?? emptyWallet();
     const orders = world.economy?.orders.filter(order => order.buyer === home && order.status === "pending").map(order => order.tool);
     let foodPlan = foodPlans.get(home);
     if (!foodPlan) { foodPlan = householdFoodPlan(world, home); foodPlans.set(home, foodPlan); }
-    const household = { stock, foodPlan, residents: residentsOf(world, home).length, partner: namesById.get(bot.partnerId ?? ''),
-      coins: wallet.coins, bait: wallet.bait, tools: wallet.tools, orders,
+    const household = { stock, foodPlan: { ...foodPlan }, residents: residentsOf(world, home).length, partner: namesById.get(bot.partnerId ?? ''),
+      coins: wallet.coins, bait: wallet.bait, tools: { ...wallet.tools }, orders,
       workshop: wallet.workshop === undefined ? undefined : tilePoint(wallet.workshop) };
-    return { household, foodDecision: behavior.foodDecision, crossingDiscovery: world.crossingDiscoveries?.[id], nextMealAt: mealTimes.get(id), id, name, skill, additionalSkills, sex, lifeStage, birth, position, movement, task, food, wood, missedMeals, compostLearning, bubble, workEffect, growth };
+    const crossing = world.crossingDiscoveries?.[id];
+    return {
+      household,
+      foodDecision: behavior.foodDecision,
+      crossingDiscovery: crossing && { ...crossing, bank: { ...crossing.bank }, farBank: { ...crossing.farBank } },
+      nextMealAt: mealTimes.get(id),
+      id, name, skill,
+      additionalSkills: additionalSkills && [...additionalSkills],
+      sex, lifeStage,
+      birth: birth && { parents: [{ ...birth.parents[0] }, { ...birth.parents[1] }], inheritedSkills: [...birth.inheritedSkills] },
+      position: { ...position },
+      movement: movement && { startedAt: movement.startedAt, stepMs: movement.stepMs, path: movement.path.map(point => ({ ...point })) },
+      task, food, wood, missedMeals, compostLearning, bubble, workEffect, growth,
+    };
   });
   const housing = { beds: colonyBedCount(world), populationLimit: settings.maximumBots };
-  const tiles = world.tiles.map(tile => tile.field?.fallowSince === undefined ? tile :
-    { ...tile, field: { ...tile.field, fertility: currentFertility(tile.field, world.time) } });
+  const tiles = world.tiles.map(tile => {
+    if (!tile.field) return { ...tile };
+    const field = tile.field.fallowSince === undefined ? { ...tile.field } :
+      { ...tile.field, fertility: currentFertility(tile.field, world.time) };
+    return { ...tile, field };
+  });
   const economy = world.economy;
   const market = economy && { treasury: economy.treasury, food: economy.marketFood,
     school: economy.school === undefined ? undefined : tilePoint(economy.school) };
-  return structuredClone({market, id:world.id, time:world.time, serverTime, revision:world.revision, stock:world.stock, tiles, bots, housing, history:world.history.slice(-35)});
+  return {
+    market,
+    id: world.id,
+    time: world.time,
+    serverTime,
+    revision: world.revision,
+    stock: { ...world.stock },
+    tiles,
+    bots,
+    housing,
+    history: world.history.slice(-35).map(entry => ({ ...entry })),
+  };
 }

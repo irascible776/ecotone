@@ -9,10 +9,20 @@ export type WorkerCommand =
   | { type: 'history'; worldId: string; botId: string; before?: number }
   | { type: 'changeSkill'; worldId: string; change: SkillChange };
 
+export type WorkerLoad = {
+  bots: Record<string, number>;
+  lagP99Ms: number;
+  rssMb: number;
+  saves: number;
+  leaseRenewals: number;
+  avgSaveMs: number;
+};
+
 type WorkerResult = WorldView | HistoryEntry[] | boolean | undefined;
 export type WorkerRequest = { requestId: number; command: WorkerCommand };
 export type WorkerMessage =
-  | { type: 'ready'; worlds: string[] }
+  | { type: 'ready'; worlds: string[]; load?: WorkerLoad }
+  | { type: 'telemetry'; load: WorkerLoad }
   | { type: 'draining' }
   | { type: 'result'; requestId: number; ok: true; value?: WorkerResult }
   | { type: 'result'; requestId: number; ok: false }

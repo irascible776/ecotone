@@ -4,6 +4,28 @@ import type { Tile, WorldMessage, WorldView } from '../../shared/protocol.js';
 
 type Viewer = { send: (message: WorldMessage) => void; close: () => void };
 export type SubscribeToWorld = (worldId: string, viewer: Viewer) => (() => void) | undefined;
+export type AsyncSubscribeToWorld = (worldId: string, viewer: Viewer) => (() => void) | undefined | Promise<(() => void) | undefined>;
+
+export type LiveWorldMetrics = {
+  activeViewers: number;
+  activeRooms: number;
+  snapshotsSent: number;
+  updatesSent: number;
+  snapshotBytes: number;
+  deltaBytes: number;
+  droppedSlowViewers: number;
+};
+
+export function tileEqual(a: Tile, b: Tile): boolean {
+  if (a === b) return true;
+  if (a.ground !== b.ground || a.tree !== b.tree || a.berries !== b.berries || a.building !== b.building) return false;
+  const fa = a.field;
+  const fb = b.field;
+  if (fa === fb) return true;
+  if (!fa || !fb) return false;
+  return fa.fertility === fb.fertility && fa.readyAt === fb.readyAt &&
+    fa.plantedFertility === fb.plantedFertility && fa.fallowSince === fb.fallowSince && fa.home === fb.home;
+}
 
 export class WorldFeed {
   private readonly viewers = new Set<Viewer>();
@@ -35,9 +57,10 @@ export class WorldFeed {
       const world = this.readWorld();
       if (!previous || !world || world.revision === previous.revision) return;
       const tiles: [number, Tile][] = [];
-      world.tiles.forEach((tile, index) => {
-        if (JSON.stringify(tile) !== JSON.stringify(previous.tiles[index])) tiles.push([index, tile]);
-      });
+      for (let index = 0; index < world.tiles.length; index++) {
+        const tile = world.tiles[index];
+        if (!tileEqual(tile, previous.tiles[index])) tiles.push([index, tile]);
+      }
       const { id: _id, ...update } = world;
       const message: WorldMessage = { type: 'update', baseRevision: previous.revision, world: { ...update, tiles } };
       this.current = world;
@@ -53,15 +76,18 @@ export class WorldFeed {
   }
 }
 
-export function createLiveWorld(server: Server, subscribe: SubscribeToWorld) {
+export function createLiveWorld(server: Server, subscribe: AsyncSubscribeToWorld, allowUpgrade?: (ip: string) => boolean) {
   const channel = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   const roomSizes = new Map<string, number>();
   const encoded = new WeakMap<WorldMessage, string>();
+  const stats = { snapshotsSent: 0, updatesSent: 0, snapshotBytes: 0, deltaBytes: 0, droppedSlowViewers: 0 };
+
   server.on('upgrade', (request, socket, head) => {
     let url: URL;
     try { url = new URL(request.url ?? '/', 'http://localhost'); }
     catch { socket.destroy(); return; }
     if (url.pathname !== '/live') return;
+    if (allowUpgrade && !allowUpgrade(request.socket.remoteAddress ?? 'unknown')) { socket.destroy(); return; }
     if (channel.clients.size >= 160) { socket.destroy(); return; }
     channel.handleUpgrade(request, socket, head, client => {
       const worldId = url.searchParams.get('world') ?? 'alder-basin';
@@ -69,27 +95,70 @@ export function createLiveWorld(server: Server, subscribe: SubscribeToWorld) {
       client.on('error', () => client.terminate());
       client.on('message', () => client.close(1008, 'Live viewing is read-only'));
       if (viewers >= 40) { client.close(1013, 'World viewer limit reached'); return; }
-      const unsubscribe = subscribe(worldId, {
+      let closed = false;
+      let joinedRoom = false;
+      let unsubscribe: (() => void) | undefined;
+      client.once('close', () => {
+        closed = true;
+        if (unsubscribe) { unsubscribe(); unsubscribe = undefined; }
+        if (joinedRoom) {
+          joinedRoom = false;
+          const remaining = (roomSizes.get(worldId) ?? 1) - 1;
+          if (remaining) roomSizes.set(worldId, remaining);
+          else roomSizes.delete(worldId);
+        }
+      });
+      void Promise.resolve(subscribe(worldId, {
         send(message) {
-          if (client.bufferedAmount > 256_000) { client.terminate(); return; }
+          if (client.bufferedAmount > 256_000) {
+            stats.droppedSlowViewers++;
+            client.terminate();
+            return;
+          }
           if (client.readyState !== WebSocket.OPEN) return;
-          const payload = encoded.get(message) ?? JSON.stringify(message);
-          encoded.set(message, payload);
+          let payload = encoded.get(message);
+          if (!payload) {
+            payload = JSON.stringify(message);
+            encoded.set(message, payload);
+          }
+          if (message.type === 'snapshot') {
+            stats.snapshotsSent++;
+            stats.snapshotBytes += payload.length;
+          } else {
+            stats.updatesSent++;
+            stats.deltaBytes += payload.length;
+          }
           client.send(payload);
         },
         close: () => client.close(1012, 'Reconnect to refresh the world'),
-      });
-      if (!unsubscribe) { client.close(1013, 'World unavailable'); return; }
-      roomSizes.set(worldId, viewers + 1);
-      client.once('close', () => {
-        unsubscribe();
-        const remaining = (roomSizes.get(worldId) ?? 1) - 1;
-        if (remaining) roomSizes.set(worldId, remaining);
-        else roomSizes.delete(worldId);
+      })).then(sub => {
+        if (!sub || closed) {
+          if (sub) sub();
+          else if (!closed) client.close(1013, 'World unavailable');
+          return;
+        }
+        const currentViewers = roomSizes.get(worldId) ?? 0;
+        if (currentViewers >= 40) {
+          sub();
+          client.close(1013, 'World viewer limit reached');
+          return;
+        }
+        unsubscribe = sub;
+        joinedRoom = true;
+        roomSizes.set(worldId, currentViewers + 1);
+      }, () => {
+        if (!closed) client.close(1013, 'World unavailable');
       });
     });
   });
   return {
+    metrics(): LiveWorldMetrics {
+      return {
+        activeViewers: channel.clients.size,
+        activeRooms: roomSizes.size,
+        ...stats,
+      };
+    },
     close() {
       for (const client of channel.clients) client.terminate();
       channel.close();

@@ -8,6 +8,7 @@ type Session = { username: string; expiresAt: number; tokenHash: string };
 export interface Accounts {
   open(): Promise<void>;
   listWorlds(): Promise<WorldOwner[]>;
+  findWorldOwner(worldId: string): Promise<WorldOwner | undefined>;
   findAccount(username: string): Promise<Account | undefined>;
   register(account: Account): Promise<Account | undefined>;
   assignWorld(username: string, worldId: string, worldName?: string): Promise<WorldOwner | undefined>;
@@ -32,6 +33,10 @@ export class FileAccounts implements Accounts {
     return this.state.accounts
       .filter((account): account is Account & { worldId: string } => typeof account.worldId === 'string')
       .map(worldOwner);
+  }
+  async findWorldOwner(worldId: string) {
+    const account = this.state.accounts.find(entry => entry.worldId === worldId);
+    return account?.worldId ? worldOwner({ username: account.username, worldId: account.worldId, worldName: account.worldName }) : undefined;
   }
   async findAccount(username: string) { return this.state.accounts.find(account => account.username === username); }
   private change<T>(update: (state: SavedAccounts) => T): Promise<T> {
@@ -108,6 +113,13 @@ export class PostgreSqlAccounts implements Accounts {
       'SELECT username, world_id AS "worldId", world_name AS "worldName" FROM ecotone_accounts WHERE world_id IS NOT NULL ORDER BY username'
     );
     return rows.map(worldOwner);
+  }
+  async findWorldOwner(worldId: string): Promise<WorldOwner | undefined> {
+    const row = (await this.pool.query<{ username: string; worldId: string; worldName: string | null }>(
+      'SELECT username, world_id AS "worldId", world_name AS "worldName" FROM ecotone_accounts WHERE world_id=$1',
+      [worldId]
+    )).rows[0];
+    return row ? worldOwner(row) : undefined;
   }
   async findAccount(username: string): Promise<Account | undefined> {
     const row = (await this.pool.query<{ username: string; worldId: string | null; worldName: string | null; passwordHash: string }>(

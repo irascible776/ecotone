@@ -6,10 +6,15 @@ import type { Pool } from "pg";
 import { createDatabasePool } from "./postgres.js";
 import { gameDay } from "../../game/settings.js";
 import { createWorld, type World } from "../../game/world.js";
+import type { HistoryEntry } from "../../shared/protocol.js";
+
+export const historyMemoryLimit = 250;
 
 export interface WorldStore {
   load(): Promise<World>;
   save(world: World): Promise<void>;
+  renewLease?(): Promise<void>;
+  history?(botId: string, before: number, limit?: number): Promise<HistoryEntry[]>;
   close(): Promise<void>;
 }
 
@@ -49,10 +54,36 @@ export class PostgreSqlWorldStore implements WorldStore {
     this.version=row.owner_version;
     const world=row.snapshot as World;
     if (world.formatVersion!==1) throw new Error("This world save uses an unsupported format.");
-    const history=await this.pool.query("SELECT entry FROM ecotone_bot_history WHERE world_id=$1 ORDER BY event_id",[world.id]);
+    const history=await this.pool.query(
+      `SELECT entry FROM (
+         SELECT entry, event_id FROM ecotone_bot_history
+         WHERE world_id=$1 ORDER BY event_id DESC LIMIT $2
+       ) recent ORDER BY event_id`,
+      [world.id, historyMemoryLimit]
+    );
     world.history=history.rows.map(row=>row.entry);
     this.savedHistoryId = world.history.at(-1)?.id ?? 0;
     return world;
+  }
+
+  async renewLease(): Promise<void> {
+    const result = await this.pool.query(`
+      UPDATE ecotone_worlds SET owner_until=clock_timestamp()+interval '45 seconds'
+      WHERE id=$1 AND owner_id=$2 AND owner_version=$3 AND owner_until>clock_timestamp()
+      RETURNING id
+    `, [this.worldId, this.workerId, this.version]);
+    if (!result.rowCount) throw new WorldOwnershipUnavailable("World ownership expired or changed.");
+  }
+
+  async history(botId: string, before = Infinity, limit = 40): Promise<HistoryEntry[]> {
+    const upper = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
+    const { rows } = await this.pool.query<{ entry: HistoryEntry }>(
+      `SELECT entry FROM ecotone_bot_history
+       WHERE world_id=$1 AND bot_id=$2 AND event_id < $3
+       ORDER BY event_id DESC LIMIT $4`,
+      [this.worldId, botId, upper, limit]
+    );
+    return rows.map(row => row.entry);
   }
 
   async save(world: World): Promise<void> {
@@ -77,6 +108,9 @@ export class PostgreSqlWorldStore implements WorldStore {
       `,[world.id,JSON.stringify(newHistory)]);
       await client.query("COMMIT");
       this.savedHistoryId = newHistory.at(-1)?.id ?? this.savedHistoryId;
+      if (world.history.length > historyMemoryLimit) {
+        world.history.splice(0, world.history.length - historyMemoryLimit);
+      }
     } catch (error) {
       await client.query("ROLLBACK").catch(()=>{});
       throw error;
@@ -108,6 +142,8 @@ async function prepareWorldTables(pool: Pool): Promise<void> {
         world_id text REFERENCES ecotone_worlds(id), event_id bigint,
         entry jsonb NOT NULL, PRIMARY KEY(world_id,event_id)
       );
+      ALTER TABLE ecotone_bot_history ADD COLUMN IF NOT EXISTS bot_id text GENERATED ALWAYS AS (entry->>'botId') STORED;
+      CREATE INDEX IF NOT EXISTS ecotone_bot_history_bot ON ecotone_bot_history(world_id, bot_id, event_id DESC);
       ALTER TABLE ecotone_worlds ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ecotone_bot_history ENABLE ROW LEVEL SECURITY;
     `);
@@ -131,13 +167,33 @@ export function createWorldStores(connectionString?: string, workerId?: string) 
       `);
       return new Map(rows.map(row => [row.id, row.owner_id]));
     },
-    async summaries() {
+    async summaries(limit?: number, offset = 0, search?: string) {
       if (!pool) throw new Error('Stored summaries require PostgreSQL.');
-      const { rows } = await pool.query<{ id: string; population: number; day: number }>(`
-        SELECT id, coalesce(population, jsonb_array_length(snapshot->'bots')) AS population,
-          coalesce(day, 1 + floor((snapshot->>'time')::bigint / $1::numeric)::int) AS day
-        FROM ecotone_worlds
-      `, [gameDay]);
+      const query = search ?
+        `SELECT w.id, coalesce(w.population, jsonb_array_length(w.snapshot->'bots')) AS population,
+           coalesce(w.day, 1 + floor((w.snapshot->>'time')::bigint / $1::numeric)::int) AS day
+         FROM ecotone_worlds w
+         LEFT JOIN ecotone_accounts a ON a.world_id = w.id
+         WHERE w.id ILIKE $2 OR coalesce(a.world_name, a.username, 'Alder Basin') ILIKE $2
+         ORDER BY w.id = 'alder-basin' DESC, w.id
+         LIMIT $3 OFFSET $4` :
+        `SELECT id, coalesce(population, jsonb_array_length(snapshot->'bots')) AS population,
+           coalesce(day, 1 + floor((snapshot->>'time')::bigint / $1::numeric)::int) AS day
+         FROM ecotone_worlds` + (limit === undefined ? '' : ' ORDER BY id = \'alder-basin\' DESC, id LIMIT $2 OFFSET $3');
+      const params = search ? [gameDay, `%${search}%`, limit ?? 100, offset] :
+        limit === undefined ? [gameDay] : [gameDay, limit, offset];
+      const { rows } = await pool.query<{ id: string; population: number; day: number }>(query, params);
+      return new Map(rows.map(({ id, ...summary }) => [id, summary]));
+    },
+    async summariesFor(ids: string[]) {
+      if (!pool) throw new Error('Stored summaries require PostgreSQL.');
+      if (!ids.length) return new Map<string, { population: number; day: number }>();
+      const { rows } = await pool.query<{ id: string; population: number; day: number }>(
+        `SELECT id, coalesce(population, jsonb_array_length(snapshot->'bots')) AS population,
+           coalesce(day, 1 + floor((snapshot->>'time')::bigint / $1::numeric)::int) AS day
+         FROM ecotone_worlds WHERE id = ANY($2)`,
+        [gameDay, ids]
+      );
       return new Map(rows.map(({ id, ...summary }) => [id, summary]));
     },
     forWorld(id: string): WorldStore {

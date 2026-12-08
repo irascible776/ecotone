@@ -1,10 +1,12 @@
 import { WebSocket } from 'ws';
-import type { WorkerCommand, WorkerMessage, WorkerRequest } from './worker_messages.js';
+import type { WorkerCommand, WorkerLoad, WorkerMessage, WorkerRequest } from './worker_messages.js';
 
 type Result = Extract<WorkerMessage, { type: 'result'; ok: true }>['value'];
 
 export class WorkerConnection {
   worlds?: Set<string>;
+  load?: WorkerLoad;
+  readonly pendingStarts = new Set<string>();
   draining = false;
   alive = true;
   private nextRequest = 0;

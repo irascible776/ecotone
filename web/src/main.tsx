@@ -4,7 +4,7 @@ import type { SessionOwner } from '../../shared/protocol.js';
 import { AccountNav } from './connection/accounts.js';
 import { useLiveWorld } from './connection/live_world.js';
 import { BotInspector } from './bot_inspector/bot_inspector.js';
-import { Atlas, useAtlas } from './atlas.js';
+import { Atlas, useWorldMeta } from './atlas.js';
 import { LandingPage } from './landing/landing_page.js';
 import './style.css';
 
@@ -49,7 +49,7 @@ function Ecotone() {
   const isLanding = !isAtlas && requestedWorld === null;
   const worldId = requestedWorld ?? 'alder-basin';
   const [owner, setOwner] = useState<SessionOwner | null>(null);
-  const { worlds, error } = useAtlas(isAtlas);
+  const { world: worldMeta, missing } = useWorldMeta(worldId, !isLanding && !isAtlas);
   useEffect(() => {
     const controller = new AbortController();
     void (async () => {
@@ -60,15 +60,14 @@ function Ecotone() {
     })();
     return () => controller.abort();
   }, []);
-  const entry = worlds?.find(world => world.id === worldId);
-  const worldName = entry?.name ?? (worldId === 'alder-basin' ? 'Alder Basin' : 'Colony');
+  const worldName = worldMeta?.name ?? (worldId === 'alder-basin' ? 'Alder Basin' : 'Colony');
   useEffect(() => {
     document.title = isLanding ? 'Ecotone' : isAtlas ? 'Ecotone · World atlas' : 'Ecotone · ' + worldName;
   }, [isLanding, isAtlas, worldName]);
   return <main className={isLanding ? 'landing_shell' : 'shell'}>
     {!isLanding && <AccountNav owner={owner} activeView={isAtlas ? 'atlas' : owner?.worldId === worldId ? 'world' : undefined} />}
-    {isLanding ? <LandingPage owner={owner} worlds={worlds} onOwnerChange={setOwner} /> :
-      isAtlas ? <Atlas worlds={worlds} error={error} /> : worlds && !entry ?
+    {isLanding ? <LandingPage owner={owner} onOwnerChange={setOwner} /> :
+      isAtlas ? <Atlas /> : missing ?
       <p role="status">World not found. <a href="/?view=atlas">Open the atlas</a>.</p> :
       <WorldScreen id={worldId} name={worldName} canEdit={owner?.worldId === worldId} />}
   </main>;
