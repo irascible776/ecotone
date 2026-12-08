@@ -35,7 +35,9 @@ async function fetchJson<T>(url: string, init?: RequestInit & { timeoutMs?: numb
     const response = await fetch(url, { ...init, signal: controller.signal });
     const text = await response.text();
     const ms = performance.now() - start;
-    const body = text ? JSON.parse(text) as T : undefined;
+    let body: T | undefined;
+    try { body = text ? JSON.parse(text) as T : undefined; }
+    catch { body = undefined; }
     return { status: response.status, ms, body };
   } finally {
     clearTimeout(timeout);
@@ -125,6 +127,10 @@ async function runDbBench(connectionString: string, count: number, botsPerWorld:
        SELECT $1, unnest($2::bigint[]), unnest($3::jsonb[])
        ON CONFLICT DO NOTHING`,
       [sampleWorldId, ids, entries]
+    );
+    await pool.query(
+      `UPDATE ecotone_worlds SET snapshot = jsonb_set(snapshot, '{nextHistoryId}', to_jsonb($2::int)) WHERE id=$1`,
+      [sampleWorldId, baseWorld.nextHistoryId]
     );
   }
   console.log(`[db-seed] seeded ${count} worlds x ${botsPerWorld} bots (${count * botsPerWorld} total bots) + ${historyRows} history rows in ${(performance.now() - seedStart).toFixed(1)}ms`);
