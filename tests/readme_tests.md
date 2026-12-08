@@ -1,0 +1,11 @@
+# tests
+
+Headless tests for autonomous work, restart recovery, compost credit, and retrying commands. Start at `world.test.ts`.
+
+`households.test.ts` checks private supplies, voluntary visits, shared homes, moving out, shelter access, emergency food, and wild resource disputes. Run `npm run test:integration` for the Phase 2 API, session, live viewer, and restart check on a disposable loopback server.
+
+`bot_daily_life.test.ts` covers meal timing and save migration, companionship, experience, wider emergency searches, and voluntary food requests.
+
+`market_and_invention.test.ts` checks repeated settlement, order refunds, bait, and evaluating a new crossing before using wood.
+
+`household_resilience.test.ts` checks specialization, supply shocks, workshop recovery, and paired invention-enabled/control simulations.

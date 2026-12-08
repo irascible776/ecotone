@@ -1,0 +1,31 @@
+{
+  "name": "ecotone",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": "^20.19.0 || >=22.12.0" },
+  "scripts": {
+    "build": "tsc --noEmit && tsc -p tsconfig.server.json && vite build web --outDir ../dist/web --emptyOutDir",
+    "start": "node dist/server/main.js",
+    "test": "tsc -p tsconfig.server.json && node --test dist/tests/*.test.js",
+    "test:integration": "tsc -p tsconfig.server.json && node --test dist/tests/phase_two.integration.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "pg": "^8.16.3",
+    "pixi.js": "^8.15.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^20.19.0",
+    "@types/pg": "^8.15.5",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}
