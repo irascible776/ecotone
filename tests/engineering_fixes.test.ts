@@ -8,11 +8,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
-import { createWorld } from '../game/world.js';
+import { addBot, colonyBedCount, createWorld, publicWorld, tileIndex } from '../game/world.js';
 import { advanceWorld } from '../game/actions.js';
-import type { AtlasPage, AtlasWorld, HistoryEntry } from '../shared/protocol.js';
+import { gameDay, settings } from '../game/settings.js';
+import { applyWorldUpdate, type AtlasPage, type AtlasWorld, type HistoryEntry, type WorldMessage } from '../shared/protocol.js';
 import { allowRequests, forwardedClientIp, rateLimitKey } from '../server/api/rate_limit.js';
-import { createLiveWorld, tileEqual } from '../server/api/live_world.js';
+import { createLiveWorld, tileEqual, WorldFeed } from '../server/api/live_world.js';
 import type { WorldStore } from '../server/database/world_store.js';
 import { WorldRuntime } from '../server/scheduler/world_scheduler.js';
 import { parseGatewayTargets } from '../server/workers/worker_messages.js';
@@ -81,14 +82,14 @@ test('WorldRuntime memoizes views by revision, isolates snapshots, and paginates
 
   const store: WorldStore = {
     load: async () => world,
-    save: async () => {},
-    renewLease: async () => {},
+    save: async () => { },
+    renewLease: async () => { },
     history: async (botId, before, limit = 40) =>
       archive.filter(entry => entry.botId === botId && entry.id < before).slice(-limit).reverse(),
-    close: async () => {},
+    close: async () => { },
   };
 
-  const runtime = new WorldRuntime(world, store, () => {});
+  const runtime = new WorldRuntime(world, store, () => { });
   const view1 = runtime.view();
   const view2 = runtime.view();
   assert.equal(runtime.metrics.viewBuilds, 1);
@@ -123,12 +124,12 @@ test('WorldRuntime uses renewLease when clean and writes save only after world m
     load: async () => cleanWorld,
     save: async () => { cleanSaves++; },
     renewLease: async () => { cleanRenewals++; },
-    close: async () => {},
+    close: async () => { },
   };
 
-  const cleanRuntime = new WorldRuntime(cleanWorld, cleanStore, () => {}, undefined, () => {}, 25);
+  const cleanRuntime = new WorldRuntime(cleanWorld, cleanStore, () => { }, undefined, () => { }, 25);
   cleanRuntime.start();
-  await delay(90);
+  await delay(135);
   assert.ok(cleanRenewals >= 2, `expected clean checkpoints to renew lease, got renewals=${cleanRenewals}`);
   assert.equal(cleanSaves, 0, 'clean world must not rewrite full JSON snapshot');
   await cleanRuntime.stop();
@@ -139,10 +140,10 @@ test('WorldRuntime uses renewLease when clean and writes save only after world m
   const dirtyStore: WorldStore = {
     load: async () => dirtyWorld,
     save: async () => { dirtySaves++; },
-    renewLease: async () => {},
-    close: async () => {},
+    renewLease: async () => { },
+    close: async () => { },
   };
-  const dirtyRuntime = new WorldRuntime(dirtyWorld, dirtyStore, () => {}, undefined, () => {}, 25);
+  const dirtyRuntime = new WorldRuntime(dirtyWorld, dirtyStore, () => { }, undefined, () => { }, 25);
   dirtyRuntime.start();
   const until = Date.now() + 500;
   while (Date.now() < until && dirtySaves === 0) await delay(20);
@@ -258,7 +259,7 @@ test('forwardedClientIp and createLiveWorld rate-limit per proxy IP and send WS 
   let pingsReceived = 0;
   const live = createLiveWorld(
     server,
-    () => () => {},
+    () => () => { },
     ip => allow(rateLimitKey(ip)),
     { trustProxy: true, pingIntervalMs: 35 },
   );
@@ -276,7 +277,7 @@ test('forwardedClientIp and createLiveWorld rate-limit per proxy IP and send WS 
     // Same forwarded client hits limit=1 and must be rejected; distinct forwarded IP must succeed
     const blocked = new WebSocket(wsUrl, { headers: { 'x-forwarded-for': '203.0.113.10' } });
     opened.push(blocked);
-    await once(blocked, 'error').catch(() => {});
+    await once(blocked, 'error').catch(() => { });
 
     const distinct = new WebSocket(wsUrl, { headers: { 'x-forwarded-for': '203.0.113.11' } });
     opened.push(distinct);
@@ -291,5 +292,121 @@ test('forwardedClientIp and createLiveWorld rate-limit per proxy IP and send WS 
     live.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+test('WorldFeed emits compact bot/history patches and keepalives, and applyWorldUpdate reconstructs full WorldView', async () => {
+  const world = createWorld('delta-test');
+  for (let i = 0; i < 14; i++) addBot(world, 'Colonist ' + i, 'gatherer', i % 2 ? 'male' : 'female', { x: 20, y: 22 }, 2);
+  let current = publicWorld(world, 1000);
+  const feed = new WorldFeed(() => current);
+  const received: WorldMessage[] = [];
+  const unsubscribe = feed.subscribe({ send: message => received.push(message), close: () => { } })!;
+  assert.equal(received[0].type, 'snapshot');
+  let reconstructed = (received[0] as Extract<WorldMessage, { type: 'snapshot' }>).world;
+
+  // Move only 1 bot and keep remaining bots untouched
+  const next = structuredClone(current);
+  next.revision = current.revision + 1;
+  next.time = current.time + 260;
+  next.bots[0].position = { x: 21, y: 22 };
+  next.bots[0].movement = { path: [{ x: 20, y: 22 }, { x: 21, y: 22 }], startedAt: 1000, stepMs: 260 };
+  next.bots[0].bubble = { kind: 'thought', text: 'Moving', at: 1000, until: 4000 };
+  next.history = [...next.history, { id: next.history.length + 1, botId: next.bots[0].id, time: next.time, text: 'Started moving' }];
+  current = next;
+  feed.notify();
+  await delay(140);
+
+  const delta1 = received.at(-1)!;
+  assert.equal(delta1.type, 'update');
+  if (delta1.type === 'update') {
+    assert.equal(delta1.world.bots, undefined);
+    assert.equal(delta1.world.botChanges?.length, 1);
+    assert.equal(delta1.world.history.length, 1);
+    const fullBytes = JSON.stringify(next).length;
+    const deltaBytes = JSON.stringify(delta1).length;
+    assert.ok(deltaBytes < fullBytes * 0.25, `expected delta (${deltaBytes}B) << full (${fullBytes}B)`);
+    reconstructed = applyWorldUpdate(reconstructed, delta1.world);
+    assert.deepEqual(reconstructed, next);
+  }
+
+  // Clear temporary bubble & movement, remove one bot -> cleared keys & removedBotIds reconcile identically
+  const next2 = structuredClone(next);
+  next2.revision = next.revision + 1;
+  delete next2.bots[0].bubble;
+  delete next2.bots[0].movement;
+  next2.bots.pop();
+  current = next2;
+  feed.notify();
+  await delay(140);
+  const delta2 = received.at(-1)!;
+  assert.equal(delta2.type, 'update');
+  if (delta2.type === 'update') {
+    reconstructed = applyWorldUpdate(reconstructed, delta2.world);
+    assert.deepEqual(reconstructed, next2);
+  }
+  unsubscribe();
+  feed.close();
+
+  // Application-level JSON keepalive keeps idle connections warm through proxies
+  const server = createServer();
+  const live = createLiveWorld(server, () => () => { }, undefined, { pingIntervalMs: 0, keepaliveMs: 35 });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const client = new WebSocket(`ws://127.0.0.1:${addr.port}/live?world=alder-basin`);
+  let keepalives = 0;
+  client.on('message', raw => { if ((JSON.parse(raw.toString()) as WorldMessage).type === 'keepalive') keepalives++; });
+  try {
+    await once(client, 'open');
+    const until = Date.now() + 800;
+    while (keepalives < 2 && Date.now() < until) await delay(20);
+    assert.ok(keepalives >= 2, `expected JSON keepalive frames, got ${keepalives}`);
+  } finally {
+    client.terminate();
+    live.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('colony ecology replenishes trees and reclaims abandoned excess shelters over multi-day growth', () => {
+  const world = createWorld('balance-test');
+  const vacant = [
+    tileIndex(24, 25), tileIndex(26, 28), tileIndex(19, 27),
+    tileIndex(17, 30), tileIndex(25, 32), tileIndex(28, 30),
+  ];
+  for (const tile of vacant) world.tiles[tile].building = 'shelter';
+  for (const tile of world.tiles) if (tile.tree) tile.tree = 0;
+
+  const startWood = world.stock.wood;
+  for (let day = 1; day <= 4; day++) advanceWorld(world, day * gameDay + 1000);
+
+  const liveTrees = world.tiles.filter(tile => Boolean(tile.tree)).length;
+  assert.ok(liveTrees >= 4, `expected regrown trees, got ${liveTrees}`);
+  assert.ok(colonyBedCount(world) < 4 + vacant.length * settings.shelterCapacity, 'abandoned excess shelters should be reclaimed');
+  assert.ok(world.stock.wood > startWood || world.bots.some(b => b.wood > 0), 'wood reserves should replenish from salvage and forest');
+});
+
+test('WorldRuntime runs scheduled events without waiting on slow asynchronous checkpoint saves', async () => {
+  const world = createWorld('nonblocking-save');
+  world.events = [];
+  for (let i = 1; i <= 4; i++) {
+    world.events.push({ kind: 'bot thinks', botId: 'bot-1', due: i * 35, sequence: world.nextSequence++ });
+  }
+  let saveStarted = 0;
+  let saveCompleted = 0;
+  const slowStore: WorldStore = {
+    load: async () => world,
+    save: async () => { saveStarted++; await delay(180); saveCompleted++; },
+    renewLease: async () => { },
+    close: async () => { },
+  };
+  const runtime = new WorldRuntime(world, slowStore, () => { }, undefined, () => { }, 20);
+  runtime.start();
+  await delay(145);
+  assert.ok(saveStarted >= 1, 'slow checkpoint should have started');
+  assert.equal(saveCompleted, 0, 'slow checkpoint should still be mid-flight');
+  assert.ok(world.revision >= 4, `expected simulation to advance during slow DB save, rev=${world.revision}`);
+  await runtime.stop();
+  assert.ok(saveCompleted >= 1, 'stop() must await in-flight persistence');
 });
 

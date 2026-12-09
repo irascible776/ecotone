@@ -1,6 +1,6 @@
 # game
 
-The simulation rules and saved world state. Start at `actions.ts` for decisions and execution or `world.ts` for the starter map. Uses shared types and has no browser or database dependencies.
+The simulation rules and saved world state. Start at `actions.ts` for decisions, daily tree regrowth, and abandoned excess shelter reclamation, or `world.ts` for the starter map and `shelterBuildLimit` tracking. Uses shared types and has no browser or database dependencies.
 
 - `bot_behavior.ts` holds the decision scores, inherited traits, feelings, and trust.
 - `bot_scouting.ts` handles resource discoveries and passing tips between bots.

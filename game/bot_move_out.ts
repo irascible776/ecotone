@@ -4,7 +4,7 @@ import { findRoute } from "./bot_movement.js";
 import { prices, walletFor } from "./household_economy.js";
 import { homeId, residentsOf, stockForHome } from "./household_stock.js";
 import { settings } from "./settings.js";
-import { addBotHistory, distance, nextRandom, tilePoint, type Bot, type BotAction, type World } from "./world.js";
+import { addBotHistory, distance, nextRandom, shelterBuildLimit, shelterCount, tilePoint, type Bot, type BotAction, type World } from "./world.js";
 
 const starterFood = 2;
 
@@ -44,6 +44,7 @@ export function chooseWhetherToMoveOut(world: World, bot: Bot): BotAction | unde
       (!request && (behavior?.nextMoveOutAt ?? 0) > world.time)) return;
 
   const shelter = request?.shelter ?? vacantHomeToMoveTo(world, bot);
+  if (shelter === undefined && shelterCount(world) >= shelterBuildLimit(world)) return;
   const food = shelter === undefined ? starterFood : starterFoodToTransfer(world, shelter);
   if (!canAffordToMove(world, bot, food)) return;
 

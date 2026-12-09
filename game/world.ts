@@ -13,8 +13,10 @@ import type { BirthDecision, ShelterDecision, WorkDecision } from "./colony_choi
 
 export type Action = "cut tree" | "gather branches" | "gather berries" | "tend field" | "build shelter" | "return to hall" | "deliver supplies" | "explore" | "scout" | "go home" | "practice skill" | "talk" | "fish" | "build school" | "learn toolmaking" | "build workshop" |
   "order tool" | "craft tool" | "plough field" | "sell food" | "buy food" | "build crossing" | "propose family" | "visit town hall" | "move out" | "eat carried food" | "ask for food";
-export type BotAction = { name: Action; target: number; trial?: DecisionTrial; mentorId?: string; skill?: SpecialistSkill; companionId?: string; resource?: SearchResource; tool?: ToolKind; orderId?: string; stretch?: number;
-  moveToHome?: number; moveOutFor?: string; fishingHome?: number; crossing?: CrossingPlan; origin?: number; travelSteps?: number };
+export type BotAction = {
+  name: Action; target: number; trial?: DecisionTrial; mentorId?: string; skill?: SpecialistSkill; companionId?: string; resource?: SearchResource; tool?: ToolKind; orderId?: string; stretch?: number;
+  moveToHome?: number; moveOutFor?: string; fishingHome?: number; crossing?: CrossingPlan; origin?: number; travelSteps?: number
+};
 export type Bot = Omit<BotView, "compostLearning" | "lifeStage" | "bubble" | "growth" | "workEffect" | "household" | "nextMealAt" | "crossingDiscovery" | "foodDecision"> & {
   adultAt: number;
   grandparentIds?: string[];
@@ -36,6 +38,7 @@ export type World = {
   formatVersion: 1; id: string; name?: string; time: number; revision: number; randomSeed: number;
   tiles: Tile[]; bots: Bot[]; stock: Stock; hall: number; hallCapacity?: number;
   households?: Record<number, Stock>;
+  vacantShelterSince?: Record<number, number>;
   mealsStaggered?: boolean;
   lifespanDays?: number;
   economy?: Economy;
@@ -61,6 +64,18 @@ export function botHasSkill(bot: Bot, skill: SpecialistSkill): boolean {
 
 export function colonyBedCount(world: World): number {
   return (world.hallCapacity ?? settings.hallCapacity) + world.tiles.filter(tile => tile.building === "shelter").length * settings.shelterCapacity;
+}
+
+/**
+ * Returns the maximum number of shelters the colony allows for its current population,
+ * scaling up smoothly with growth while hard-capping idle hut sprawl.
+ */
+export function shelterBuildLimit(world: World): number {
+  return Math.min(Math.ceil(settings.maximumBots / 2), Math.max(3, Math.ceil(world.bots.length * 0.65)));
+}
+
+export function shelterCount(world: World): number {
+  return world.tiles.filter(tile => tile.building === "shelter").length;
 }
 
 export function nextRandom(world: World): number {
@@ -99,7 +114,9 @@ export function addBot(world: World, name: string, skill: Bot["skill"], sex: Bot
   const ordinal = world.nextBotId++;
   const bot: Bot = {
     id: "bot-" + ordinal, name, skill, sex, position, task: "Looking for work",
-    food: 0, wood: 0, missedMeals: 0, adultAt: world.time + Math.max(0, 1 - startingAgeDays) * gameDay, memory: [], compostWeights: { bias: 0, depletedSoil: 0 }
+    food: 0, wood: 0, missedMeals: 0,
+    adultAt: world.time + (startingAgeDays > 0 ? Math.max(0, 1 - startingAgeDays) : 4) * gameDay,
+    memory: [], compostWeights: { bias: 0, depletedSoil: 0 }
   };
   world.bots.push(bot);
   scheduleEvent(world, world.time + 50 * world.bots.length, { kind: "bot thinks", botId: bot.id });
@@ -143,21 +160,21 @@ export function createWorld(id = "alder-basin", setup?: EcosystemSetup): World {
   for (let x = 23; x <= 28; x++) setPath(x, 12);
   for (let x = 23; x <= 33; x++) setPath(x, 20);
   world.tiles[tileIndex(20, 21)].building = "hall";
-  for (const [x, y, fertility] of [[10,20,38],[13,20,85],[10,24,48],[13,24,76]]) {
-    world.tiles[tileIndex(x,y)].field = { fertility };
+  for (const [x, y, fertility] of [[10, 20, 38], [13, 20, 85], [10, 24, 48], [13, 24, 76]]) {
+    world.tiles[tileIndex(x, y)].field = { fertility };
   }
-  for (const [x,y] of [[9,19],[11,19],[8,21],[12,25],[9,24],[26,15],[29,16],[12,28],[15,20],[38,15],[38,24],[38,27],[38,30],[38,32]]) {
-    world.tiles[tileIndex(x,y)].berries = 2;
+  for (const [x, y] of [[9, 19], [11, 19], [8, 21], [12, 25], [9, 24], [26, 15], [29, 16], [12, 28], [15, 20], [38, 15], [38, 24], [38, 27], [38, 30], [38, 32]]) {
+    world.tiles[tileIndex(x, y)].berries = 2;
   }
-  const trees = [[24,17],[26,16],[28,11],[29,13],[20,17],[25,19]];
+  const trees = [[24, 17], [26, 16], [28, 11], [29, 13], [20, 17], [25, 19]];
   for (let attempt = 0; attempt < 340 && trees.length < 62; attempt++) {
-    const x = 2 + Math.floor(nextRandom(world)*30);
-    const y = 2 + Math.floor(nextRandom(world)*36);
-    if ((x<17 && y<12) || (x>22 && y<16) || (x<13 && y>27) || (x>23 && y>30)) {
-      if (!trees.some(([tx,ty])=>Math.abs(x-tx)+Math.abs(y-ty)<2)) trees.push([x,y]);
+    const x = 2 + Math.floor(nextRandom(world) * 30);
+    const y = 2 + Math.floor(nextRandom(world) * 36);
+    if ((x < 17 && y < 12) || (x > 22 && y < 16) || (x < 13 && y > 27) || (x > 23 && y > 30)) {
+      if (!trees.some(([tx, ty]) => Math.abs(x - tx) + Math.abs(y - ty) < 2)) trees.push([x, y]);
     }
   }
-  for (const [x,y] of trees) { const tile=world.tiles[tileIndex(x,y)]; if (tile.ground==="grass" && !tile.berries) tile.tree=3; }
+  for (const [x, y] of trees) { const tile = world.tiles[tileIndex(x, y)]; if (tile.ground === "grass" && !tile.berries) tile.tree = 3; }
 
   if (starterBots) {
     starterBots.forEach((entry, index) => {
@@ -175,8 +192,8 @@ export function createWorld(id = "alder-basin", setup?: EcosystemSetup): World {
     addBot(world, "Tej", "builder", "male", { x: 20, y: 23 }, 3);
     addBot(world, "Ira", "gatherer", "male", { x: 10, y: 22 }, 1);
   }
-  scheduleEvent(world, settings.treeRegrowMs, { kind:"new trees" });
-  scheduleEvent(world, gameDay, { kind:"new day" });
+  scheduleEvent(world, settings.treeRegrowMs, { kind: "new trees" });
+  scheduleEvent(world, gameDay, { kind: "new day" });
   return world;
 }
 
@@ -232,9 +249,11 @@ export function publicWorld(world: World, serverTime = Date.now()): WorldView {
     const orders = world.economy?.orders.filter(order => order.buyer === home && order.status === "pending").map(order => order.tool);
     let foodPlan = foodPlans.get(home);
     if (!foodPlan) { foodPlan = householdFoodPlan(world, home); foodPlans.set(home, foodPlan); }
-    const household = { stock, foodPlan: { ...foodPlan }, residents: residentsOf(world, home).length, partner: namesById.get(bot.partnerId ?? ''),
+    const household = {
+      stock, foodPlan: { ...foodPlan }, residents: residentsOf(world, home).length, partner: namesById.get(bot.partnerId ?? ''),
       coins: wallet.coins, bait: wallet.bait, tools: { ...wallet.tools }, orders,
-      workshop: wallet.workshop === undefined ? undefined : tilePoint(wallet.workshop) };
+      workshop: wallet.workshop === undefined ? undefined : tilePoint(wallet.workshop)
+    };
     const crossing = world.crossingDiscoveries?.[id];
     return {
       household,
@@ -258,8 +277,10 @@ export function publicWorld(world: World, serverTime = Date.now()): WorldView {
     return { ...tile, field };
   });
   const economy = world.economy;
-  const market = economy && { treasury: economy.treasury, food: economy.marketFood,
-    school: economy.school === undefined ? undefined : tilePoint(economy.school) };
+  const market = economy && {
+    treasury: economy.treasury, food: economy.marketFood,
+    school: economy.school === undefined ? undefined : tilePoint(economy.school)
+  };
   return {
     market,
     id: world.id,

@@ -107,8 +107,75 @@ export type WorldView = {
   market?: { treasury: number; food: number; school?: Point };
   housing: { beds: number; populationLimit: number };
 };
-export type WorldUpdate = Omit<WorldView, "id" | "tiles"> & { tiles: [number, Tile][] };
-export type WorldMessage = { type: "snapshot"; world: WorldView } | { type: "update"; world: WorldUpdate; baseRevision: number };
+export type BotPatch = Partial<BotView> & { id: string; cleared?: (keyof BotView)[] };
+export type WorldUpdate = Omit<WorldView, "id" | "tiles" | "bots"> & {
+  tiles: [number, Tile][];
+  bots?: BotView[];
+  botChanges?: BotPatch[];
+  removedBotIds?: string[];
+  botOrder?: string[];
+  historyReset?: boolean;
+};
+export type WorldMessage =
+  | { type: "snapshot"; world: WorldView }
+  | { type: "update"; world: WorldUpdate; baseRevision: number }
+  | { type: "keepalive"; serverTime: number };
+
+/** Reconstructs a full WorldView snapshot from a sparse tile/bot/history delta update. */
+export function applyWorldUpdate(current: WorldView, update: WorldUpdate): WorldView {
+  const tiles = update.tiles.length ? [...current.tiles] : current.tiles;
+  for (const [index, tile] of update.tiles) tiles[index] = tile;
+
+  let bots: BotView[];
+  if (update.bots !== undefined) {
+    bots = update.bots;
+  } else if (update.botChanges?.length || update.removedBotIds?.length || update.botOrder) {
+    const byId = new Map(current.bots.map(bot => [bot.id, bot]));
+    for (const id of update.removedBotIds ?? []) byId.delete(id);
+    for (const patch of update.botChanges ?? []) {
+      const merged: Record<string, unknown> = { ...(byId.get(patch.id) ?? {}), ...patch };
+      delete merged.cleared;
+      for (const key of patch.cleared ?? []) delete merged[key];
+      byId.set(patch.id, merged as BotView);
+    }
+    if (update.botOrder) {
+      bots = update.botOrder.flatMap(id => {
+        const bot = byId.get(id);
+        return bot ? [bot] : [];
+      });
+    } else {
+      const orderedIds = current.bots.map(bot => bot.id).filter(id => byId.has(id));
+      for (const id of byId.keys()) if (!orderedIds.includes(id)) orderedIds.push(id);
+      bots = orderedIds.map(id => byId.get(id)!);
+    }
+  } else {
+    bots = current.bots;
+  }
+
+  let history: HistoryEntry[];
+  if (update.historyReset || !current.history.length) {
+    history = update.history;
+  } else if (update.history.length) {
+    const lastId = current.history.at(-1)!.id;
+    const added = update.history.filter(entry => entry.id > lastId);
+    history = added.length ? [...current.history, ...added].slice(-35) : current.history;
+  } else {
+    history = current.history;
+  }
+
+  return {
+    id: current.id,
+    time: update.time,
+    serverTime: update.serverTime,
+    revision: update.revision,
+    stock: update.stock,
+    market: update.market,
+    housing: update.housing,
+    tiles,
+    bots,
+    history,
+  };
+}
 
 export type WorldOwner = { username: string; worldId: string; worldName?: string };
 export type SessionOwner = { username: string; worldId: string | null; worldName?: string };

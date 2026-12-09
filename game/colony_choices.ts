@@ -2,7 +2,7 @@ import { vacantShelter } from './bot_housing.js';
 import { botPantry, foodTarget } from './household_stock.js';
 import { behaviorOf, chooseOption, feelProud, learnFromDecision, showBotBubble, type DecisionTrial } from './bot_behavior.js';
 import { gameDay, settings } from './settings.js';
-import { colonyBedCount, nextRandom, scheduleEvent, type Bot, type BotAction, type World } from './world.js';
+import { colonyBedCount, nextRandom, scheduleEvent, shelterBuildLimit, shelterCount, type Bot, type BotAction, type World } from './world.js';
 
 export type WorkDecision = { botId: string; trial: DecisionTrial };
 export type ShelterDecision = WorkDecision & { previousBeds: number };
@@ -50,7 +50,8 @@ export function finishGatherDecision(world: World, bot: Bot, trial: DecisionTria
 
 export function considerBuilding(world: World, bot: Bot, target: number): BotAction | undefined {
   const spareBeds = colonyBedCount(world) - world.bots.length;
-  const nearCapacity = vacantShelter(world) === undefined && world.bots.length < settings.maximumBots;
+  const nearCapacity = vacantShelter(world) === undefined && world.bots.length < settings.maximumBots &&
+    shelterCount(world) < shelterBuildLimit(world);
   if (!nearCapacity || botPantry(world, bot).wood < settings.shelterCost) return;
   const behavior = behaviorOf(bot);
   if ((behavior.nextBuildingAt ?? 0) > world.time) return;
@@ -94,7 +95,8 @@ export function reviewBuiltShelter(world: World, tile: number): void {
 export function pairingDecision(world: World, bot: Bot, partner: Bot): DecisionTrial {
   const situation = Math.min(1, botPantry(world, bot).food / foodTarget(world, bot, 4));
   const trust = behaviorOf(bot).trust?.[partner.id] ?? 0;
-  return chooseOption(bot, 'pairing', ['Pair', 'Wait'], situation, 0.42 + situation * 0.18 + trust / 300, nextRandom(world));
+  const crowding = Math.max(0, world.bots.length / settings.maximumBots - 0.5) * 0.50;
+  return chooseOption(bot, 'pairing', ['Pair', 'Wait'], situation, 0.42 + situation * 0.18 + trust / 300 - crowding, nextRandom(world));
 }
 
 export function reviewPreviousBirths(world: World): void {

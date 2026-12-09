@@ -1,25 +1,27 @@
 # Ecotone Benchmark & Verification Report
 
-All numbers below were measured after the engineering fixes at commit `3da82cf` across three environments:
+All numbers below were measured across the standalone local host, Supabase PostgreSQL, and live Render + local isolated cluster runs (updated after the WS sparse-delta, non-blocking DB checkpoint, and colony ecology fixes):
 1. **Local host:** Node `v20.20.2`, `linux x64` (loopback & in-memory engine/WS benchmarks via `npm run bench`).
-2. **Managed PostgreSQL:** Supabase Session Pooler (`aws-0-ap-south-1.pooler.supabase.com:5432`) over TLS from the local client (`npm run bench:prod -- db-bench`).
-3. **Deployed cluster:** Render Free Tier Singapore (`ecotone-gateway`, `ecotone-w1`, `ecotone-w2`; `0.1 vCPU` shared burstable, `512 MB` RAM limit per service) connected to Supabase PostgreSQL.
-
-> **Scope note:** `npm run test:cluster` (automated local multi-process cluster test) was not executed locally because no local PostgreSQL instance was running; distributed cluster placement, 220-bot stability, and crash failover were instead verified directly on the live Render + Supabase deployment.
+2. **Isolated PostgreSQL 16 (`npm run test:cluster`):** Clean disposable PostgreSQL `16` instance on `127.0.0.1:55432` exercising single-gateway lease failover and 2-gateway mesh + leader failover.
+3. **Managed PostgreSQL & Render cluster:** Historical measurements from commit `3da82cf` on Supabase Session Pooler (`aws-0-ap-south-1.pooler.supabase.com:5432`) and Render Free Tier Singapore (`ecotone-gateway`, `ecotone-w1`, `ecotone-w2`).
 
 ---
 
 ## 1. Automated Test Suite Status
 
-Ran `npm run build && npm test && npm run test:integration`:
-- **`npm run build`:** Passed (`tsc --noEmit`, `tsc -p tsconfig.server.json`, Vite client bundle across 791 modules in `12.91s`).
-- **`npm test`:** **61 / 61 passed** (`0` failed, `0` skipped, `9.33s`), including 5 regression tests in [tests/engineering_fixes.test.ts](../tests/engineering_fixes.test.ts):
+Ran `npm run build && npm test && npm run test:integration` and `npm run test:cluster` (isolated PG16):
+- **`npm run build`:** Passed (`tsc --noEmit`, `tsc -p tsconfig.server.json`, Vite client bundle across 791 modules in `7.32s`).
+- **`npm test`:** **66 / 66 passed** (`0` failed, `0` skipped, `6.34s`), including 8 regression tests in [tests/engineering_fixes.test.ts](../tests/engineering_fixes.test.ts):
   - IPv6 `/64` rate-limit grouping & LRU bucket eviction under full map capacity
   - Structural `tileEqual` equality across nested field state
   - Revision-keyed `WorldRuntime.view()` memoization, snapshot isolation, & store fallback history pagination
   - Dirty-gated `renewLease()` on idle checkpoints vs `save()` on world mutations
+  - Asynchronous non-blocking `WorldRuntime` checkpoint queue (`enqueueCheckpoint` / `persistQueue`) so slow DB commits do not delay simulation events
   - HTTP verification of legacy `/api/atlas`, paginated/filtered `/api/atlas?page=&limit=&q=`, `/api/atlas/:id`, and `/metrics`
-- **`npm run test:integration`:** **1 / 1 passed** (`phase_two.integration.js`, `3.18s`).
+  - `GATEWAY_URLS` mesh target parsing, trusted `x-forwarded-for` WS rate limiting, and `15s` protocol + `3s` idle JSON `keepalive` broadcasts
+  - Compact `WorldFeed` `botChanges` / `history` delta patches (`applyWorldUpdate`) and multi-day colony ecology tree regrowth + abandoned shelter reclamation
+- **`npm run test:integration`:** **1 / 1 passed** (`phase_two.integration.js`, `2.69s`).
+- **`npm run test:cluster` (isolated PostgreSQL 16):** **2 / 2 passed** (`cluster.integration.js`, `57.59s`: single-gateway worker failover in `48.80s` and 2-gateway mesh + placement leader failover in `8.56s`).
 
 ---
 
@@ -27,16 +29,17 @@ Ran `npm run build && npm test && npm run test:integration`:
 
 | Benchmark Scenario | Measurement Before / Baseline | Measurement After Optimization | Impact |
 | --- | --- | --- | --- |
-| **50 worlds × 4 bots** (200 bots, 4h sim / 39,000 events) | — | `5,673.7 ms` (**6,874 events/s**, **42.3× real-time**)<br>Slice `p50 = 124.05 ms`, `p99 = 380.22 ms` | High simulation headroom on single Node thread |
-| **4 worlds × 50 bots** (200 bots, 4h sim / 41,408 events) | — | `4,668.0 ms` (**8,871 events/s**, **51.4× real-time**)<br>Slice `p50 = 89.49 ms`, `p99 = 196.40 ms` | Handles `AGENTS.md` 200-bot 4-world load cleanly |
-| **Real-time 200-bot soak** (1.5s, 4×50 + `WorldFeed` diffs) | — | Lag `p50 = 10.34 ms`, **`p99 = 17.58 ms`**, `max = 25.59 ms`<br>`rss = 112 MB`, `wsMsgs = 52` (`2,182 KB`) | Sub-20ms P99 loop lag under live diffs |
-| **WebSocket wire frame** (40×40 map, 2 changed tiles) | `34,247 B` full snapshot | `3,119 B` incremental delta | **90.9% smaller** wire payload |
-| **1,000 flushes × 1,600 tiles diffing** | `1,418.05 ms` (`JSON.stringify`) | `1,288.02 ms` (`tileEqual`) | **1.1× faster** CPU + zero per-tile string allocations |
+| **50 worlds × 4 bots** (200 bots, 4h sim / 39,000 events) | — | `3,056.4 ms` (**12,760 events/s**, **78.5× real-time**)<br>Slice `p50 = 52.47 ms`, `p99 = 230.61 ms` | High simulation headroom on single Node thread |
+| **4 worlds × 50 bots** (200 bots, 4h sim / 41,408 events) | — | `2,874.9 ms` (**14,404 events/s**, **83.5× real-time**)<br>Slice `p50 = 53.51 ms`, `p99 = 107.69 ms` | Handles `AGENTS.md` 200-bot 4-world load cleanly |
+| **Real-time 200-bot soak** (1.5s, 4×50 + `WorldFeed` diffs) | `wsMsgs = 52` (`2,182 KB` before sparse bot diffs) | Lag `p50 = 10.37 ms`, **`p99 = 26.82 ms`**, `max = 31.78 ms`<br>`rss = 139 MB`, `wsMsgs = 52` (**`404 KB`**) | **81.5% lower WS soak bandwidth** across 200 bots |
+| **WebSocket wire frame** (17 bots, 35 history, single bot update) | `41,567 B` full-bot `WorldUpdate` | `1,290 B` sparse `botChanges` delta | **96.9% smaller** colony update frame |
+| **WebSocket wire frame** (40×40 map, 2 changed tiles) | `34,247 B` full snapshot | `3,119 B` incremental delta | **90.9% smaller** vs full snapshot |
+| **1,000 flushes × 1,600 tiles diffing** | `1,480.79 ms` (`JSON.stringify`) | `848.48 ms` (`tileEqual`) | **1.7× faster** CPU + zero per-tile string allocations |
 | **World state serialization (20,000 history events)** | `2,276 KB` unbounded | `61 KB` (250-entry tail) | **97.3% smaller** in-RAM / snapshot footprint |
-| **View construction (`WorldRuntime.view()`)** | `9.953 ms` (`1` uncached `publicWorld`) | `0.800 ms` across `1,000` calls (`viewBuilds = 1`, `~0.8 µs/call`) | Eliminates redundant tile/bot cloning on read bursts |
+| **View construction (`WorldRuntime.view()`)** | `4.148 ms` (`1` uncached `publicWorld`) | `0.373 ms` across `1,000` calls (`viewBuilds = 1`, `~0.37 µs/call`) | Eliminates redundant tile/bot cloning on read bursts |
 | **Idle checkpoints (`140ms` @ `25ms` cadence)** | `5` full snapshot writes (`~305 KB`) | `0` snapshot saves, `5` `renewLease()` calls | Eliminates unnecessary idle JSONB rewrites |
-| **`AtlasCache` burst (`100` cold concurrent + `100` warm)** | `200` uncached origin queries | **`1` origin query** (`hits = 100`, `misses = 1`, `26.1 ms`) | **99.5% DB query coalescing** on thundering herd |
-| **Live standalone gateway loopback (16 worlds, 24 WS viewers)** | — | `24/24` snapshots, `0` dropped slow viewers<br>`/api/atlas?page=1&limit=12` `p99 = 86.83 ms`, `rss = 84 MB`, `heap = 17 MB` | Responsive local HTTP/WS serving |
+| **`AtlasCache` burst (`100` cold concurrent + `100` warm)** | `200` uncached origin queries | **`1` origin query** (`hits = 100`, `misses = 1`, `27.2 ms`) | **99.5% DB query coalescing** on thundering herd |
+| **Live standalone gateway loopback (16 worlds, 24 WS viewers)** | — | `24/24` snapshots, `3` updates (`deltaBytes = 1,524 B`), `0` dropped slow viewers<br>`/api/atlas?page=1&limit=12` `p99 = 29.67 ms`, `rss = 84 MB`, `heap = 15 MB` | Responsive local HTTP/WS serving |
 
 ---
 
@@ -93,8 +96,8 @@ Verified live on `https://ecotone-gateway.onrender.com` with Google Chrome DevTo
 
 ## 6. Multi-Gateway Mesh & Leader Failover Verification (Isolated Local PostgreSQL 16)
 Executed via `npm run test:cluster` against a clean disposable PostgreSQL 16 instance (`tests/cluster.integration.ts`):
-- **Single-gateway rebalancing & 45s lease crash recovery:** Passed in **`49.57 s`** (`6/6` worlds rebalanced across `w1`/`w2`/`w3` and reclaimed by single surviving worker after `SIGKILL`).
-- **2-Gateway Mesh (`G1` + `G2` ↔ `w1` + `w2`) + Placement Leader Failover:** Passed in **`9.37 s`**:
+- **Single-gateway rebalancing & 45s lease crash recovery:** Passed in **`48.80 s`** (`6/6` worlds rebalanced across `w1`/`w2`/`w3` and reclaimed by single surviving worker after `SIGKILL`).
+- **2-Gateway Mesh (`G1` + `G2` ↔ `w1` + `w2`) + Placement Leader Failover:** Passed in **`8.56 s`**:
   - Both Gateways attached cleanly to both workers (`workers = 2` on both `/health` checks) with exactly `1` elected placement leader (`ecotone_gateway_leader` + `pg_try_advisory_xact_lock`).
   - Session created on `G1` authenticated `POST .../skill` sent to standby `G2` (`200 OK`), and the live update streamed simultaneously to WebSocket viewers connected to both `G1` and `G2`.
   - After `SIGKILL` crashed the active placement leader, the standby Gateway kept all worker links and live viewer streams open uninterrupted (`standbyClosed = false`), reclaimed `placementLeader = true`, and provisioned new worlds cleanly.

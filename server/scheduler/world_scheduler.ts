@@ -3,7 +3,7 @@ import { WorkerScheduler } from "./worker_scheduler.js";
 import { advanceWorld, assignSkill, matchesSkillAssignment } from "../../game/actions.js";
 import { publicWorld, type World } from "../../game/world.js";
 import { type HistoryEntry, type Skill, type SpecialistSkill, type WorldView } from "../../shared/protocol.js";
-import type { WorldStore } from "../database/world_store.js";
+import { historyMemoryLimit, type WorldStore } from "../database/world_store.js";
 
 export type RuntimeMetrics = {
   saves: number;
@@ -16,6 +16,8 @@ export type RuntimeMetrics = {
 
 export class WorldRuntime {
   private queue = Promise.resolve();
+  private persistQueue = Promise.resolve();
+  private checkpointInFlight = false;
   private closed = false;
   private safeToSave = true;
   private dirty = false;
@@ -74,19 +76,32 @@ export class WorldRuntime {
     }
   }
 
-  private async persistCheckpoint(): Promise<void> {
-    const start = performance.now();
-    if (this.dirty || !this.store.renewLease) {
-      await this.store.save(this.world);
-      this.dirty = false;
-      this.metrics.saves++;
-    } else {
-      await this.store.renewLease();
-      this.metrics.leaseRenewals++;
-    }
-    const elapsed = performance.now() - start;
-    this.metrics.lastSaveMs = elapsed;
-    this.metrics.totalSaveMs += elapsed;
+  private enqueueCheckpoint(): void {
+    if (this.checkpointInFlight || this.closed) return;
+    const shouldSave = this.dirty || !this.store.renewLease;
+    const snapshot = shouldSave ? structuredClone(this.world) : undefined;
+    this.checkpointInFlight = true;
+    const job = this.persistQueue.then(async () => {
+      if (!this.safeToSave) return;
+      const start = performance.now();
+      if (snapshot) {
+        await this.store.save(snapshot);
+        this.metrics.saves++;
+        if (this.world.revision === snapshot.revision) this.dirty = false;
+        if (this.world.history.length > historyMemoryLimit) {
+          this.world.history.splice(0, this.world.history.length - historyMemoryLimit);
+        }
+      } else {
+        await this.store.renewLease!();
+        this.metrics.leaseRenewals++;
+      }
+      const elapsed = performance.now() - start;
+      this.metrics.lastSaveMs = elapsed;
+      this.metrics.totalSaveMs += elapsed;
+    });
+    this.persistQueue = job.catch(error => this.handleSaveFailure(error)).finally(() => {
+      this.checkpointInFlight = false;
+    });
   }
 
   private scheduleWake(): void {
@@ -98,9 +113,9 @@ export class WorldRuntime {
         this.runDueEvents();
         if (Date.now()>=this.nextCheckpoint) {
           this.nextCheckpoint=Date.now()+this.checkpointMs;
-          await this.persistCheckpoint();
+          this.enqueueCheckpoint();
         }
-      }).catch(error=>this.handleSaveFailure(error)).finally(()=>this.scheduleWake());
+      }).finally(()=>this.scheduleWake());
     });
   }
 
@@ -119,6 +134,7 @@ export class WorldRuntime {
 
   changeSkill(requestId: string, botId: string, skill: Skill, additionalSkills?: SpecialistSkill[]): Promise<boolean> {
     return this.runInOrder(async()=>{
+      await this.persistQueue;
       if (this.closed) throw new Error("The world is unavailable.");
       this.runDueEvents();
       const previous=this.world.ownerCommands[requestId];
@@ -148,6 +164,7 @@ export class WorldRuntime {
     this.closed=true;
     this.scheduler.cancel(this.world.id);
     await this.queue;
+    await this.persistQueue;
     try {
       if (this.safeToSave) {
         this.runDueEvents();

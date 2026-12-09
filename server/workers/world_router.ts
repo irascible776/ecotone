@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Server } from 'node:http';
 import { WebSocketServer } from 'ws';
 import type { World } from '../../game/world.js';
-import type { HistoryEntry, WorldMessage, WorldView } from '../../shared/protocol.js';
+import { applyWorldUpdate, type HistoryEntry, type WorldMessage, type WorldView } from '../../shared/protocol.js';
 import type { SubscribeToWorld } from '../api/live_world.js';
 import { createWorldStores } from '../database/world_store.js';
 import { WorkerConnection } from './worker_connection.js';
@@ -267,14 +267,12 @@ export class WorldRouter implements WorldAccess {
   }
 
   private receiveWorld(id: string, stream: WorldStream, message: WorldMessage) {
+    if (message.type === 'keepalive') return;
     if (message.type === 'snapshot') stream.current = message.world;
     else {
       const current = stream.current;
       if (!current || current.revision !== message.baseRevision) { this.closeStream(id, stream); return; }
-      const { tiles: changes, ...update } = message.world;
-      const tiles = changes.length ? [...current.tiles] : current.tiles;
-      for (const [index, tile] of changes) tiles[index] = tile;
-      stream.current = { id, ...update, tiles };
+      stream.current = applyWorldUpdate(current, message.world);
     }
     for (const viewer of stream.viewers) viewer.send(message);
   }

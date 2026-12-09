@@ -1,6 +1,6 @@
 # api
 
-Live WebSocket delivery. Start at `live_world.ts` for snapshots, batches, 15s WebSocket `ping`/`pong` keepalives, proxy IP rate limiting, and slow viewer handling. Reads the current world from the scheduler.
+Live WebSocket delivery. Start at `live_world.ts` for snapshots, sparse bot/history `WorldUpdate` deltas, 3s idle JSON `keepalive` broadcasts + 15s WebSocket `ping`/`pong` keepalives, proxy IP rate limiting, and slow viewer handling. Reads the current world from the scheduler.
 
 `account_session.ts` signs users in. `live_world.ts` groups public, read-only WebSocket viewers by world ID.
 

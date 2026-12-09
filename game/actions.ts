@@ -23,7 +23,7 @@ import { canTryFirstCompost, plantOrHarvestField } from "./compost_learning.js";
 import { considerBuilding, finishFarmDecision, finishGatherDecision, rankFoodWork, recordBuiltShelter, reviewBuiltShelter, reviewPreviousBirths } from "./colony_choices.js";
 import { resolveWildClaims } from "./resource_claims.js";
 import { gameDay, settings } from "./settings.js";
-import { addBotHistory, botHasSkill, colonyBedCount, createWorld, distance, nextRandom, scheduleEvent, tileIndex, tilePoint, updateSavedLifespan, type Action, type Bot, type BotAction, type ScheduledEvent, type SkillAssignment, type World } from "./world.js";
+import { addBotHistory, botHasSkill, colonyBedCount, createWorld, distance, nextRandom, scheduleEvent, shelterBuildLimit, shelterCount, tileIndex, tilePoint, updateSavedLifespan, type Action, type Bot, type BotAction, type ScheduledEvent, type SkillAssignment, type World } from "./world.js";
 
 function workInFields(world: World, bot: Bot): { name: Action; target: number }[] {
   const reserved = new Set(world.bots.flatMap(other => other.action?.name === "tend field" ? [other.action.target] : []));
@@ -53,7 +53,9 @@ function workInFields(world: World, bot: Bot): { name: Action; target: number }[
 }
 
 function needsMoreShelter(world: World): boolean {
-  return world.bots.length < settings.maximumBots && vacantShelter(world) === undefined;
+  return world.bots.length < settings.maximumBots &&
+    vacantShelter(world) === undefined &&
+    shelterCount(world) < shelterBuildLimit(world);
 }
 
 function availableWork(world: World, bot: Bot): BotAction[] {
@@ -204,7 +206,8 @@ function chooseNextAction(world: World, bot: Bot): void {
   if (tipWork && startWalking(world, bot, tipWork)) return;
   if (bot.missedMeals || botPantry(world, bot).food < foodTarget(world, bot, 3)) {
     if (exploreForResource(world, bot, "food")) return;
-  } else if ((botHasSkill(bot, "lumberjack") && botPantry(world, bot).wood < settings.shelterCost * 2) || needsBuildingWood(world, bot) || needsToolWood(world, bot)) {
+  } else if (world.tiles.some(tile => Boolean(tile.tree)) &&
+      ((botHasSkill(bot, "lumberjack") && botPantry(world, bot).wood < settings.shelterCost * 2) || needsBuildingWood(world, bot) || needsToolWood(world, bot))) {
     if (exploreForResource(world, bot, "wood")) return;
   } else if (atHome || atHall) {
     if ((behavior.chattingUntil ?? 0) > world.time) {
@@ -510,19 +513,88 @@ function removeBot(world: World, bot: Bot, note: string): void {
   }
 }
 
+function reclaimAbandonedShelters(world: World): void {
+  const tracker = (world.vacantShelterSince ??= {});
+  const reserved = new Set(world.bots.flatMap(bot => [
+    bot.action?.moveToHome,
+    bot.behavior?.moveOutRequest && bot.behavior.moveOutRequest.until > world.time ? bot.behavior.moveOutRequest.shelter : undefined,
+  ]).filter((tile): tile is number => tile !== undefined));
+  let remainingEmpty = 0;
+  const matureEmpty: number[] = [];
+  for (let home = 0; home < world.tiles.length; home++) {
+    const tile = world.tiles[home];
+    if (tile.building !== "shelter") {
+      delete tracker[home];
+      continue;
+    }
+    const isEmpty = residentsOf(world, home).length === 0 && !reserved.has(home) &&
+      !world.shelterDecisions?.[home] &&
+      !world.economy?.orders.some(order => order.buyer === home && order.status === "pending");
+    if (!isEmpty) {
+      delete tracker[home];
+      continue;
+    }
+    remainingEmpty++;
+    const since = (tracker[home] ??= world.time);
+    if (world.time - since >= 2 * gameDay) matureEmpty.push(home);
+  }
+  let totalShelters = shelterCount(world);
+  const desiredEmpty = world.bots.length >= settings.maximumBots ? 0 : 1;
+  const maxShelters = shelterBuildLimit(world);
+  let changed = false;
+  for (const home of matureEmpty) {
+    const excessVacant = remainingEmpty > desiredEmpty;
+    const overShelterLimit = totalShelters > maxShelters;
+    if (!excessVacant && !overShelterLimit) break;
+
+    // Recycle long-empty excess shelter back into town hall supplies and clear land for forest regrowth.
+    const tile = world.tiles[home];
+    const pantry = world.households?.[home];
+    if (pantry) {
+      world.stock.food += pantry.food;
+      world.stock.wood += pantry.wood;
+      world.stock.compost += pantry.compost;
+      delete world.households![home];
+    }
+    const hallWallet = walletFor(world, world.hall);
+    const oldWallet = world.economy?.wallets[home];
+    if (oldWallet) {
+      hallWallet.coins += oldWallet.coins;
+      hallWallet.bait += oldWallet.bait;
+      delete world.economy!.wallets[home];
+    }
+    world.stock.wood += Math.floor(settings.shelterCost / 2);
+    delete tile.building;
+    delete tracker[home];
+    for (const plot of world.tiles) {
+      if (plot.field?.home !== home) continue;
+      if (plot.field.readyAt === undefined) delete plot.field;
+      else delete plot.field.home;
+    }
+    remainingEmpty--;
+    totalShelters--;
+    changed = true;
+  }
+  if (changed) {
+    clearRouteCache(world);
+    forgetRiverbanks(world);
+  }
+}
+
 function runNewDay(world: World): void {
   expireToolOrders(world);
   rememberKnownGrandparents(world);
   reviewPreviousBirths(world);
+  reclaimAbandonedShelters(world);
   scheduleEvent(world,world.time+gameDay,{kind:"new day"});
 }
 
 function growTrees(world: World): void {
-  let wanted=Math.min(3,settings.treeCap-world.tiles.filter(tile=>tile.tree).length);
-  for (let attempts=0;attempts<180 && wanted>0;attempts++) {
-    const x=2+Math.floor(nextRandom(world)*30), y=2+Math.floor(nextRandom(world)*36);
+  let wanted=Math.min(4,settings.treeCap-world.tiles.filter(tile=>tile.tree).length);
+  for (let attempts=0;attempts<220 && wanted>0;attempts++) {
+    const x=1+Math.floor(nextRandom(world)*38), y=2+Math.floor(nextRandom(world)*36);
     const tile=world.tiles[tileIndex(x,y)];
-    if ((y<18||y>31) && tile.ground==="grass" && !tile.tree && !tile.building && !tile.field && tile.berries===undefined) {
+    if (tile.ground==="grass" && !tile.tree && !tile.building && !tile.field && tile.berries===undefined) {
       tile.tree=3;
       wanted--;
     }

@@ -74,7 +74,7 @@ export function proposeFamilyOnArrival(world: World, proposer: Bot, invitation: 
   }
 
   addBotHistory(world, neighbor.id, "Agreed to raise a child with " + proposer.name + ".");
-  for (const parent of [proposer, neighbor]) behaviorOf(parent).nextPairingAt = world.time + gameDay;
+  for (const parent of [proposer, neighbor]) behaviorOf(parent).nextPairingAt = world.time + 4 * gameDay;
   const decisions = [{ botId: proposer.id, trial: offer }, { botId: neighbor.id, trial: answer }];
   const [mother, father] = proposer.sex === "female" ? [proposer, neighbor] : [neighbor, proposer];
   welcomeChild(world, home, mother, father, decisions);

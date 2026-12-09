@@ -1,6 +1,6 @@
 import { WebSocket, WebSocketServer } from 'ws';
 import type { Server } from 'node:http';
-import type { Tile, WorldMessage, WorldView } from '../../shared/protocol.js';
+import type { BotPatch, BotView, HistoryEntry, Tile, WorldMessage, WorldUpdate, WorldView } from '../../shared/protocol.js';
 import { forwardedClientIp } from './rate_limit.js';
 
 type Viewer = { send: (message: WorldMessage) => void; close: () => void };
@@ -26,6 +26,92 @@ export function tileEqual(a: Tile, b: Tile): boolean {
   if (!fa || !fb) return false;
   return fa.fertility === fb.fertility && fa.readyAt === fb.readyAt &&
     fa.plantedFertility === fb.plantedFertility && fa.fallowSince === fb.fallowSince && fa.home === fb.home;
+}
+
+function valueEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!valueEqual(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key) || !valueEqual(objA[key], objB[key])) return false;
+  }
+  return true;
+}
+
+function diffBot(prev: BotView, next: BotView): BotPatch | undefined {
+  const patch: Record<string, unknown> = { id: next.id };
+  const cleared: (keyof BotView)[] = [];
+  let changed = false;
+  const prevRecord = prev as Record<string, unknown>;
+  const nextRecord = next as Record<string, unknown>;
+  for (const key of Object.keys(nextRecord)) {
+    if (key === 'id') continue;
+    const nextVal = nextRecord[key];
+    const prevVal = prevRecord[key];
+    if (nextVal === undefined) {
+      if (prevVal !== undefined) {
+        cleared.push(key as keyof BotView);
+        changed = true;
+      }
+      continue;
+    }
+    if (!valueEqual(prevVal, nextVal)) {
+      patch[key] = nextVal;
+      changed = true;
+    }
+  }
+  for (const key of Object.keys(prevRecord)) {
+    if (key === 'id' || prevRecord[key] === undefined) continue;
+    if (nextRecord[key] === undefined && !cleared.includes(key as keyof BotView)) {
+      cleared.push(key as keyof BotView);
+      changed = true;
+    }
+  }
+  if (!changed) return undefined;
+  if (cleared.length) patch.cleared = cleared;
+  return patch as BotPatch;
+}
+
+function diffBots(prevBots: BotView[], nextBots: BotView[]) {
+  const prevById = new Map(prevBots.map(bot => [bot.id, bot]));
+  const nextById = new Map(nextBots.map(bot => [bot.id, bot]));
+  const botChanges: BotPatch[] = [];
+  for (const bot of nextBots) {
+    const prev = prevById.get(bot.id);
+    if (!prev) {
+      botChanges.push(bot as BotPatch);
+      continue;
+    }
+    const patch = diffBot(prev, bot);
+    if (patch) botChanges.push(patch);
+  }
+  const removedBotIds = prevBots.filter(bot => !nextById.has(bot.id)).map(bot => bot.id);
+  const orderChanged = prevBots.length !== nextBots.length || prevBots.some((bot, index) => bot.id !== nextBots[index]?.id);
+  return {
+    ...(botChanges.length ? { botChanges } : {}),
+    ...(removedBotIds.length ? { removedBotIds } : {}),
+    ...(orderChanged ? { botOrder: nextBots.map(bot => bot.id) } : {}),
+  };
+}
+
+function diffHistory(prev: HistoryEntry[], next: HistoryEntry[]): { history: HistoryEntry[]; historyReset?: boolean } {
+  if (!next.length) return { history: [], ...(prev.length ? { historyReset: true } : {}) };
+  if (!prev.length) return { history: next, historyReset: true };
+  const prevLastId = prev.at(-1)!.id;
+  if (next[0].id > prevLastId) return { history: next, historyReset: next.length < prev.length };
+  const prevOldest = prev[0].id;
+  if (next[0].id < prevOldest) return { history: next, historyReset: true };
+  return { history: next.filter(entry => entry.id > prevLastId) };
 }
 
 export class WorldFeed {
@@ -62,8 +148,16 @@ export class WorldFeed {
         const tile = world.tiles[index];
         if (!tileEqual(tile, previous.tiles[index])) tiles.push([index, tile]);
       }
-      const { id: _id, ...update } = world;
-      const message: WorldMessage = { type: 'update', baseRevision: previous.revision, world: { ...update, tiles } };
+      const { id: _id, tiles: _tiles, bots: nextBots, history: nextHistory, ...scalar } = world;
+      const botsDiff = diffBots(previous.bots, nextBots);
+      const historyDiff = diffHistory(previous.history, nextHistory);
+      const update: WorldUpdate = {
+        ...scalar,
+        tiles,
+        ...botsDiff,
+        ...historyDiff,
+      };
+      const message: WorldMessage = { type: 'update', baseRevision: previous.revision, world: update };
       this.current = world;
       for (const viewer of this.viewers) viewer.send(message);
     }, 100);
@@ -80,6 +174,7 @@ export class WorldFeed {
 export type LiveWorldOptions = {
   trustProxy?: boolean;
   pingIntervalMs?: number;
+  keepaliveMs?: number;
 };
 
 export function createLiveWorld(
@@ -92,9 +187,11 @@ export function createLiveWorld(
   const roomSizes = new Map<string, number>();
   const encoded = new WeakMap<WorldMessage, string>();
   const alive = new WeakSet<WebSocket>();
+  const lastSentAt = new WeakMap<WebSocket, number>();
   const stats = { snapshotsSent: 0, updatesSent: 0, snapshotBytes: 0, deltaBytes: 0, droppedSlowViewers: 0 };
   const trustProxy = options.trustProxy ?? false;
   const pingIntervalMs = options.pingIntervalMs ?? 15_000;
+  const keepaliveMs = options.keepaliveMs ?? 3_000;
   const heartbeat = pingIntervalMs > 0 ? setInterval(() => {
     for (const client of channel.clients) {
       if (client.readyState !== WebSocket.OPEN) continue;
@@ -108,6 +205,21 @@ export function createLiveWorld(
   }, pingIntervalMs) : undefined;
   heartbeat?.unref();
 
+  const keepalive = keepaliveMs > 0 ? setInterval(() => {
+    const now = Date.now();
+    let payload: string | undefined;
+    for (const client of channel.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const last = lastSentAt.get(client) ?? 0;
+      if (now - last < keepaliveMs) continue;
+      if (client.bufferedAmount > 256_000) continue;
+      payload ??= JSON.stringify({ type: 'keepalive', serverTime: now } satisfies WorldMessage);
+      lastSentAt.set(client, now);
+      client.send(payload);
+    }
+  }, keepaliveMs) : undefined;
+  keepalive?.unref();
+
   server.on('upgrade', (request, socket, head) => {
     let url: URL;
     try { url = new URL(request.url ?? '/', 'http://localhost'); }
@@ -118,6 +230,7 @@ export function createLiveWorld(
     if (channel.clients.size >= 160) { socket.destroy(); return; }
     channel.handleUpgrade(request, socket, head, client => {
       alive.add(client);
+      lastSentAt.set(client, Date.now());
       const worldId = url.searchParams.get('world') ?? 'alder-basin';
       const viewers = roomSizes.get(worldId) ?? 0;
       client.on('pong', () => alive.add(client));
@@ -153,10 +266,11 @@ export function createLiveWorld(
           if (message.type === 'snapshot') {
             stats.snapshotsSent++;
             stats.snapshotBytes += payload.length;
-          } else {
+          } else if (message.type === 'update') {
             stats.updatesSent++;
             stats.deltaBytes += payload.length;
           }
+          lastSentAt.set(client, Date.now());
           client.send(payload);
         },
         close: () => client.close(1012, 'Reconnect to refresh the world'),
@@ -190,6 +304,7 @@ export function createLiveWorld(
     },
     close() {
       if (heartbeat) clearInterval(heartbeat);
+      if (keepalive) clearInterval(keepalive);
       for (const client of channel.clients) client.terminate();
       channel.close();
     },
